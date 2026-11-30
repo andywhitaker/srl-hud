@@ -312,15 +312,22 @@ func (p *GNMIProvider) GetPrefixSet(ctx context.Context, name string) (*model.Pr
 }
 
 // QueryLeafRefTargets resolves live candidate values for any normalized YANG leafref target path.
-// It dispatches to rich helpers for interfaces, routing policies, and prefix-sets, and uses a
-// generic parent-list gNMI Get for all other YANG leafref paths.
+// It delegates to QueryLeafRefTargetsScoped with no scope bindings.
 func (p *GNMIProvider) QueryLeafRefTargets(ctx context.Context, targetPath string) ([]model.LeafRefCandidate, error) {
+	return p.QueryLeafRefTargetsScoped(ctx, targetPath, nil)
+}
+
+// QueryLeafRefTargetsScoped resolves live candidate values for any normalized YANG leafref
+// target path, binding concrete ancestor list keys from scopeKeys (e.g. {"network-instance": "vrf-cust"})
+// instead of wildcards where applicable. It dispatches to rich helpers for interfaces, routing
+// policies, and prefix-sets, and uses a generic parent-list gNMI Get for all other YANG paths.
+func (p *GNMIProvider) QueryLeafRefTargetsScoped(ctx context.Context, targetPath string, scopeKeys map[string]string) ([]model.LeafRefCandidate, error) {
 	norm := model.NormalizePath(targetPath)
 	if norm == "/" || norm == "" {
 		return []model.LeafRefCandidate{}, nil
 	}
 
-	cacheKey := "leafref:" + norm
+	cacheKey := leafRefCacheKey(norm, scopeKeys)
 	if cached, ok := p.cache.get(cacheKey); ok {
 		return cloneCandidates(cached.([]model.LeafRefCandidate)), nil
 	}
@@ -332,7 +339,7 @@ func (p *GNMIProvider) QueryLeafRefTargets(ctx context.Context, targetPath strin
 
 	switch norm {
 	case "/interface/subinterface/name", "/interface/subinterface/index":
-		candidates, err = p.leafRefSubinterfaces(ctx)
+		candidates, err = p.leafRefSubinterfaces(ctx, scopeKeys)
 	case "/interface/name":
 		candidates, err = p.leafRefInterfaces(ctx)
 	case "/routing-policy/policy/name":
@@ -340,7 +347,7 @@ func (p *GNMIProvider) QueryLeafRefTargets(ctx context.Context, targetPath strin
 	case "/routing-policy/prefix-set/name":
 		candidates, err = p.leafRefPrefixSets(ctx)
 	default:
-		candidates, err = p.leafRefGeneric(ctx, norm)
+		candidates, err = p.leafRefGeneric(ctx, norm, scopeKeys)
 	}
 	if err != nil {
 		return nil, err
@@ -350,14 +357,45 @@ func (p *GNMIProvider) QueryLeafRefTargets(ctx context.Context, targetPath strin
 	return candidates, nil
 }
 
-func (p *GNMIProvider) leafRefSubinterfaces(ctx context.Context) ([]model.LeafRefCandidate, error) {
+func leafRefCacheKey(norm string, scopeKeys map[string]string) string {
+	if len(scopeKeys) == 0 {
+		return "leafref:" + norm
+	}
+	keys := make([]string, 0, len(scopeKeys))
+	for k, v := range scopeKeys {
+		if strings.TrimSpace(k) != "" && strings.TrimSpace(v) != "" {
+			keys = append(keys, k)
+		}
+	}
+	if len(keys) == 0 {
+		return "leafref:" + norm
+	}
+	sort.Strings(keys)
+	var b strings.Builder
+	b.WriteString("leafref:")
+	b.WriteString(norm)
+	for _, k := range keys {
+		b.WriteByte('|')
+		b.WriteString(k)
+		b.WriteByte('=')
+		b.WriteString(strings.TrimSpace(scopeKeys[k]))
+	}
+	return b.String()
+}
+
+func (p *GNMIProvider) leafRefSubinterfaces(ctx context.Context, scopeKeys map[string]string) ([]model.LeafRefCandidate, error) {
 	ifaces, err := p.ListInterfaces(ctx)
 	if err != nil {
 		return nil, err
 	}
 
+	wantIface := strings.TrimSpace(scopeKeys["interface"])
+
 	var out []model.LeafRefCandidate
 	for _, iface := range ifaces {
+		if wantIface != "" && iface.Name != wantIface {
+			continue
+		}
 		for _, sub := range iface.Subinterfaces {
 			var ips []string
 			ips = append(ips, sub.IPv4Addrs...)
@@ -396,12 +434,46 @@ func (p *GNMIProvider) leafRefSubinterfaces(ctx context.Context) ([]model.LeafRe
 				detailParts = append(detailParts, "ips="+strings.Join(ips, ","))
 			}
 
+			var preview []string
+			if sub.Description != "" {
+				preview = append(preview, "description "+formatPreviewScalar(sub.Description))
+			}
+			if sub.Type != "" {
+				preview = append(preview, "type "+sub.Type)
+			}
+			if sub.AdminState != "" {
+				preview = append(preview, "admin-state "+sub.AdminState)
+			}
+			if sub.OperState != "" {
+				preview = append(preview, "oper-state "+sub.OperState)
+			}
+			if sub.MTU > 0 {
+				preview = append(preview, fmt.Sprintf("ip-mtu %d", sub.MTU))
+			}
+			if len(sub.IPv4Addrs) > 0 {
+				preview = append(preview, "ipv4")
+				for _, addr := range sub.IPv4Addrs {
+					preview = append(preview, "  address "+addr)
+				}
+			}
+			if len(sub.IPv6Addrs) > 0 {
+				preview = append(preview, "ipv6")
+				for _, addr := range sub.IPv6Addrs {
+					preview = append(preview, "  address "+addr)
+				}
+			}
+			if sub.NetworkInstance != "" {
+				preview = append(preview, "network-instance "+sub.NetworkInstance)
+			}
+
 			out = append(out, model.LeafRefCandidate{
-				Value:       sub.Name,
-				Summary:     strings.Join(summaryParts, " — "),
-				Detail:      strings.Join(detailParts, " "),
-				Tag:         tag,
-				Highlighted: highlighted,
+				Value:        sub.Name,
+				Summary:      strings.Join(summaryParts, " — "),
+				Detail:       strings.Join(detailParts, " "),
+				Tag:          tag,
+				Highlighted:  highlighted,
+				ConcretePath: fmt.Sprintf("/interface[name=%s]/subinterface[index=%d]", sub.InterfaceName, sub.Index),
+				PreviewLines: capPreviewLines(preview),
 			})
 		}
 	}
@@ -436,12 +508,39 @@ func (p *GNMIProvider) leafRefInterfaces(ctx context.Context) ([]model.LeafRefCa
 		if tag == "" {
 			tag = iface.AdminState
 		}
+
+		var preview []string
+		if iface.Description != "" {
+			preview = append(preview, "description "+formatPreviewScalar(iface.Description))
+		}
+		if iface.AdminState != "" {
+			preview = append(preview, "admin-state "+iface.AdminState)
+		}
+		if iface.OperState != "" {
+			preview = append(preview, "oper-state "+iface.OperState)
+		}
+		if iface.Speed != "" {
+			preview = append(preview, "port-speed "+iface.Speed)
+		}
+		if iface.MTU > 0 {
+			preview = append(preview, fmt.Sprintf("mtu %d", iface.MTU))
+		}
+		for _, sub := range iface.Subinterfaces {
+			line := fmt.Sprintf("subinterface %d", sub.Index)
+			if sub.NetworkInstance != "" {
+				line += " (" + sub.NetworkInstance + ")"
+			}
+			preview = append(preview, line)
+		}
+
 		out = append(out, model.LeafRefCandidate{
-			Value:       iface.Name,
-			Summary:     summary,
-			Detail:      strings.Join(details, " "),
-			Tag:         tag,
-			Highlighted: strings.EqualFold(iface.OperState, "up"),
+			Value:        iface.Name,
+			Summary:      summary,
+			Detail:       strings.Join(details, " "),
+			Tag:          tag,
+			Highlighted:  strings.EqualFold(iface.OperState, "up"),
+			ConcretePath: fmt.Sprintf("/interface[name=%s]", iface.Name),
+			PreviewLines: capPreviewLines(preview),
 		})
 	}
 	return out, nil
@@ -461,6 +560,10 @@ func (p *GNMIProvider) leafRefRoutingPolicies(ctx context.Context) ([]model.Leaf
 		}
 		summary := fmt.Sprintf("%d %s", len(pol.Statements), stmtWord)
 		var previews []string
+		var previewLines []string
+		if pol.DefaultAction != "" {
+			previewLines = append(previewLines, "default-action", "  policy-result "+pol.DefaultAction)
+		}
 		for _, st := range pol.Statements {
 			act := st.Action.PolicyResult
 			if act == "" {
@@ -478,6 +581,52 @@ func (p *GNMIProvider) leafRefRoutingPolicies(ctx context.Context) ([]model.Leaf
 				matchDesc = "any"
 			}
 			previews = append(previews, fmt.Sprintf("%s: %s -> %s", st.Name, matchDesc, act))
+
+			previewLines = append(previewLines, "statement "+st.Name)
+			var matchLines []string
+			if st.Match.Protocol != "" {
+				matchLines = append(matchLines, "    protocol "+st.Match.Protocol)
+			}
+			if st.Match.PrefixSet != "" {
+				matchLines = append(matchLines, "    prefix-set "+st.Match.PrefixSet)
+			}
+			if len(st.Match.Family) > 0 {
+				matchLines = append(matchLines, "    family [ "+strings.Join(st.Match.Family, " ")+" ]")
+			}
+			if st.Match.CommunitySet != "" {
+				matchLines = append(matchLines, "    community-set "+st.Match.CommunitySet)
+			}
+			if st.Match.BGPASPathSet != "" {
+				matchLines = append(matchLines, "    as-path-set "+st.Match.BGPASPathSet)
+			}
+			if st.Match.BGPASPathLength != "" {
+				matchLines = append(matchLines, "    as-path-length "+st.Match.BGPASPathLength)
+			}
+			if len(st.Match.Extra) > 0 {
+				extraKeys := make([]string, 0, len(st.Match.Extra))
+				for k := range st.Match.Extra {
+					extraKeys = append(extraKeys, k)
+				}
+				sort.Strings(extraKeys)
+				for _, k := range extraKeys {
+					matchLines = append(matchLines, fmt.Sprintf("    %s %s", k, st.Match.Extra[k]))
+				}
+			}
+			if len(matchLines) > 0 {
+				previewLines = append(previewLines, "  match")
+				previewLines = append(previewLines, matchLines...)
+			}
+			var actLines []string
+			if st.Action.PolicyResult != "" {
+				actLines = append(actLines, "    policy-result "+st.Action.PolicyResult)
+			}
+			for _, mod := range st.Action.Modifications {
+				actLines = append(actLines, "    "+mod)
+			}
+			if len(actLines) > 0 {
+				previewLines = append(previewLines, "  action")
+				previewLines = append(previewLines, actLines...)
+			}
 		}
 
 		tag := ""
@@ -486,10 +635,12 @@ func (p *GNMIProvider) leafRefRoutingPolicies(ctx context.Context) ([]model.Leaf
 		}
 
 		out = append(out, model.LeafRefCandidate{
-			Value:   pol.Name,
-			Summary: summary,
-			Detail:  strings.Join(previews, "; "),
-			Tag:     tag,
+			Value:        pol.Name,
+			Summary:      summary,
+			Detail:       strings.Join(previews, "; "),
+			Tag:          tag,
+			ConcretePath: fmt.Sprintf("/routing-policy/policy[name=%s]", pol.Name),
+			PreviewLines: capPreviewLines(previewLines),
 		})
 	}
 	return out, nil
@@ -517,11 +668,14 @@ func (p *GNMIProvider) leafRefPrefixSets(ctx context.Context) ([]model.LeafRefCa
 	out := make([]model.LeafRefCandidate, 0, len(sets))
 	for _, ps := range sets {
 		var formatted []string
+		var preview []string
 		for _, pr := range ps.Prefixes {
 			if pr.MaskLengthRange != "" {
 				formatted = append(formatted, fmt.Sprintf("%s (%s)", pr.IPPrefix, pr.MaskLengthRange))
+				preview = append(preview, fmt.Sprintf("prefix %s", pr.IPPrefix), fmt.Sprintf("  mask-length-range %s", pr.MaskLengthRange))
 			} else {
 				formatted = append(formatted, pr.IPPrefix)
+				preview = append(preview, fmt.Sprintf("prefix %s", pr.IPPrefix))
 			}
 		}
 		summary := strings.Join(formatted, ", ")
@@ -533,16 +687,18 @@ func (p *GNMIProvider) leafRefPrefixSets(ctx context.Context) ([]model.LeafRefCa
 			unit = "prefix"
 		}
 		out = append(out, model.LeafRefCandidate{
-			Value:   ps.Name,
-			Summary: summary,
-			Detail:  strings.Join(formatted, ", "),
-			Tag:     fmt.Sprintf("%d %s", len(ps.Prefixes), unit),
+			Value:        ps.Name,
+			Summary:      summary,
+			Detail:       strings.Join(formatted, ", "),
+			Tag:          fmt.Sprintf("%d %s", len(ps.Prefixes), unit),
+			ConcretePath: fmt.Sprintf("/routing-policy/prefix-set[name=%s]", ps.Name),
+			PreviewLines: capPreviewLines(preview),
 		})
 	}
 	return out, nil
 }
 
-func (p *GNMIProvider) leafRefGeneric(ctx context.Context, normTargetPath string) ([]model.LeafRefCandidate, error) {
+func (p *GNMIProvider) leafRefGeneric(ctx context.Context, normTargetPath string, scopeKeys map[string]string) ([]model.LeafRefCandidate, error) {
 	parts := strings.Split(strings.Trim(normTargetPath, "/"), "/")
 	if len(parts) < 2 {
 		return []model.LeafRefCandidate{}, nil
@@ -550,8 +706,10 @@ func (p *GNMIProvider) leafRefGeneric(ctx context.Context, normTargetPath string
 
 	keyLeaf := parts[len(parts)-1]
 	listName := parts[len(parts)-2]
-	parentPathStr := "/" + strings.Join(parts[:len(parts)-1], "/")
-	gnmiParentPath := buildWildcardParentPath(parentPathStr)
+	parentParts := parts[:len(parts)-1]
+	parentPathStr := "/" + strings.Join(parentParts, "/")
+	gnmiParentPath := buildScopedParentPath(parentPathStr, scopeKeys)
+	boundScope := extractBoundAncestors(gnmiParentPath)
 
 	resp, err := p.gnmiGet(ctx, []*gnmi.Path{gnmiParentPath}, gnmi.GetRequest_CONFIG)
 	if err != nil {
@@ -560,7 +718,8 @@ func (p *GNMIProvider) leafRefGeneric(ctx context.Context, normTargetPath string
 		}
 		resp, err = p.gnmiGet(ctx, []*gnmi.Path{gnmiParentPath}, gnmi.GetRequest_ALL)
 		if err != nil {
-			// Return empty slice on NotFound instead of hard error when no instances configured yet.
+			// Return empty slice on NotFound instead of hard error (and never widen a
+			// scoped query to wildcard "*" since cross-VRF references are invalid in SR Linux).
 			if isNotFoundLike(err) {
 				return []model.LeafRefCandidate{}, nil
 			}
@@ -571,11 +730,22 @@ func (p *GNMIProvider) leafRefGeneric(ctx context.Context, normTargetPath string
 	seen := make(map[string]int)
 	var out []model.LeafRefCandidate
 
-	addItem := func(item map[string]any, parentContext string) {
+	addItem := func(item map[string]any, parentContext string, ancestors map[string]string) {
 		val := jsonString(item, keyLeaf)
 		if val == "" {
 			return
 		}
+		// Enforce scope isolation: if an ancestor key was explicitly bound in scopeKeys,
+		// reject any item belonging to a different ancestor instance.
+		if !matchesBoundScope(ancestors, boundScope) {
+			return
+		}
+
+		mergedAncestors := mergeStringMaps(boundScope, ancestors)
+		if parentContext == "" {
+			parentContext = tagFromAncestors(parentParts[:len(parentParts)-1], mergedAncestors)
+		}
+
 		summary := jsonString(item, "description")
 		if summary == "" {
 			if t := jsonString(item, "type"); t != "" {
@@ -608,22 +778,37 @@ func (p *GNMIProvider) leafRefGeneric(ctx context.Context, normTargetPath string
 			}
 		}
 
-		cand := model.LeafRefCandidate{
-			Value:   val,
-			Summary: summary,
-			Detail:  strings.Join(detailParts, " "),
-			Tag:     tag,
+		concretePath := buildConcreteItemPath(parentParts, mergedAncestors, listName, keyLeaf, val, item)
+		previewLines := formatObjectPreview(item, keyLeaf)
+		if len(previewLines) == 0 {
+			previewLines = []string{fmt.Sprintf("%s %s", keyLeaf, formatPreviewScalar(val))}
 		}
-		if idx, exists := seen[val]; exists {
+
+		cand := model.LeafRefCandidate{
+			Value:        val,
+			Summary:      summary,
+			Detail:       strings.Join(detailParts, " "),
+			Tag:          tag,
+			ConcretePath: concretePath,
+			PreviewLines: previewLines,
+		}
+		dedupKey := concretePath
+		if dedupKey == "" {
+			dedupKey = val
+		}
+		if idx, exists := seen[dedupKey]; exists {
 			if out[idx].Summary == "" && cand.Summary != "" {
 				out[idx].Summary = cand.Summary
 			}
 			if out[idx].Detail == "" && cand.Detail != "" {
 				out[idx].Detail = cand.Detail
 			}
+			if len(out[idx].PreviewLines) == 0 && len(cand.PreviewLines) > 0 {
+				out[idx].PreviewLines = cand.PreviewLines
+			}
 			return
 		}
-		seen[val] = len(out)
+		seen[dedupKey] = len(out)
 		out = append(out, cand)
 	}
 
@@ -632,13 +817,14 @@ func (p *GNMIProvider) leafRefGeneric(ctx context.Context, normTargetPath string
 		for _, upd := range notif.GetUpdate() {
 			fullElems := combineElems(prefixElems, upd.GetPath().GetElem())
 			parentTag := ancestorTag(fullElems, listName)
+			pathAncestors := ancestorKeysFromElems(fullElems, listName)
 
 			raw := decodeTypedValueJSON(upd.GetVal())
 			if raw == nil {
 				continue
 			}
 
-			taggedItems := extractListObjectsWithTag(raw, listName, keyLeaf, parentTag)
+			taggedItems := extractListObjectsWithContext(raw, listName, keyLeaf, parentTag, pathAncestors)
 			if len(taggedItems) == 0 {
 				// Update might directly represent one list element keyed in the gNMI path.
 				if m, ok := raw.(map[string]any); ok {
@@ -647,20 +833,179 @@ func (p *GNMIProvider) leafRefGeneric(ctx context.Context, normTargetPath string
 						m[keyLeaf] = keyVal
 					}
 					if jsonString(m, keyLeaf) != "" {
-						taggedItems = []taggedMap{{item: m, tag: parentTag}}
+						taggedItems = []taggedMap{{item: m, tag: parentTag, ancestors: pathAncestors}}
 					}
 				}
 			}
 			for _, ti := range taggedItems {
-				addItem(ti.item, ti.tag)
+				addItem(ti.item, ti.tag, ti.ancestors)
 			}
 		}
 	}
 
 	sort.Slice(out, func(i, j int) bool {
-		return naturalLess(out[i].Value, out[j].Value)
+		if out[i].Value != out[j].Value {
+			return naturalLess(out[i].Value, out[j].Value)
+		}
+		return naturalLess(out[i].ConcretePath, out[j].ConcretePath)
 	})
 	return out, nil
+}
+
+// GetObjectPreview fetches a concrete SR Linux object via gNMI (trying CONFIG then ALL)
+// and formats it as deterministic SR Linux-style indented config lines.
+func (p *GNMIProvider) GetObjectPreview(ctx context.Context, concretePath string) ([]string, error) {
+	concretePath = strings.TrimSpace(concretePath)
+	if concretePath == "" {
+		return nil, fmt.Errorf("empty concrete path")
+	}
+
+	cacheKey := "preview:" + concretePath
+	if cached, ok := p.cache.get(cacheKey); ok {
+		return append([]string(nil), cached.([]string)...), nil
+	}
+
+	gnmiPath, err := parseGNMIPath(concretePath)
+	if err != nil {
+		return nil, err
+	}
+
+	dataTypes := []gnmi.GetRequest_DataType{
+		gnmi.GetRequest_CONFIG,
+		gnmi.GetRequest_ALL,
+	}
+
+	var lastErr error
+	for _, dt := range dataTypes {
+		resp, getErr := p.gnmiGet(ctx, []*gnmi.Path{gnmiPath}, dt)
+		if getErr != nil {
+			if isAuthError(getErr) {
+				return nil, getErr
+			}
+			lastErr = getErr
+			continue
+		}
+		if lines, ok := renderPreviewFromResponse(resp, gnmiPath); ok {
+			p.cache.set(cacheKey, append([]string(nil), lines...))
+			return lines, nil
+		}
+	}
+
+	if lastErr != nil {
+		return nil, lastErr
+	}
+	return nil, fmt.Errorf("no object returned for path %q", concretePath)
+}
+
+func renderPreviewFromResponse(resp *gnmi.GetResponse, reqPath *gnmi.Path) ([]string, bool) {
+	if resp == nil || reqPath == nil || len(reqPath.GetElem()) == 0 {
+		return nil, false
+	}
+	lastElem := reqPath.GetElem()[len(reqPath.GetElem())-1]
+	targetName := stripModulePrefix(lastElem.GetName())
+	reqKeys := lastElem.GetKey()
+
+	skipKeys := make([]string, 0, len(reqKeys))
+	primaryKey := ""
+	if pk, ok := listPrimaryKey[targetName]; ok {
+		primaryKey = pk
+	}
+	for k := range reqKeys {
+		skipKeys = append(skipKeys, k)
+		if primaryKey == "" {
+			primaryKey = k
+		}
+	}
+
+	for _, notif := range resp.GetNotification() {
+		for _, upd := range notif.GetUpdate() {
+			raw := decodeTypedValueJSON(upd.GetVal())
+			if raw == nil {
+				continue
+			}
+
+			// 1. If the requested path targets a keyed list element, unwrap list wrappers
+			//    (e.g. {"srl_nokia-bgp:group": [{...}]} or {"srl_nokia-network-instance:network-instance": [...]}).
+			if len(reqKeys) > 0 {
+				if objs := extractListObjects(raw, targetName, primaryKey); len(objs) > 0 {
+					chosen := objs[0]
+					for _, obj := range objs {
+						if objectMatchesKeys(obj, reqKeys) {
+							chosen = obj
+							break
+						}
+					}
+					if lines := formatObjectPreview(chosen, skipKeys...); len(lines) > 0 {
+						return lines, true
+					}
+					if lines := formatObjectPreview(chosen); len(lines) > 0 {
+						return lines, true
+					}
+				}
+			}
+
+			// 2. Direct JSON object map (common for SR Linux keyed Get responses and containers).
+			if m, ok := raw.(map[string]any); ok {
+				// Unwrap single-key wrapper matching targetName (e.g. {"srl_nokia-bgp:bgp": {...}}).
+				if len(m) == 1 {
+					if inner, found := findField(m, targetName); found {
+						if im, ok := inner.(map[string]any); ok {
+							m = im
+						}
+					}
+				}
+				if lines := formatObjectPreview(m, skipKeys...); len(lines) > 0 {
+					return lines, true
+				}
+				if lines := formatObjectPreview(m); len(lines) > 0 {
+					return lines, true
+				}
+				continue
+			}
+
+			// 3. Top-level array of maps (take matching or first entry).
+			if sl, ok := raw.([]any); ok && len(sl) > 0 {
+				if firstMap, ok := sl[0].(map[string]any); ok {
+					chosen := firstMap
+					for _, item := range sl {
+						if im, ok := item.(map[string]any); ok && objectMatchesKeys(im, reqKeys) {
+							chosen = im
+							break
+						}
+					}
+					if lines := formatObjectPreview(chosen, skipKeys...); len(lines) > 0 {
+						return lines, true
+					}
+				}
+				if scalars, ok := formatScalarSlice(sl); ok {
+					return []string{fmt.Sprintf("%s [ %s ]", targetName, strings.Join(scalars, " "))}, true
+				}
+				continue
+			}
+
+			// 4. Scalar leaf value fallback.
+			if s := formatPreviewValue(raw); s != "" {
+				return []string{fmt.Sprintf("%s %s", targetName, s)}, true
+			}
+		}
+	}
+	return nil, false
+}
+
+func objectMatchesKeys(obj map[string]any, keys map[string]string) bool {
+	if len(keys) == 0 {
+		return true
+	}
+	for k, want := range keys {
+		if want == "" || want == "*" {
+			continue
+		}
+		got := stripModulePrefix(jsonString(obj, k))
+		if got != "" && got != want {
+			return false
+		}
+	}
+	return true
 }
 
 // GetStateValue converts a concrete path (gNMI bracket syntax, slash-delimited CLI path,
@@ -1382,8 +1727,9 @@ func formatAnyConcise(v any) string {
 }
 
 type taggedMap struct {
-	item map[string]any
-	tag  string
+	item      map[string]any
+	tag       string
+	ancestors map[string]string
 }
 
 // extractListObjects searches decoded JSON_IETF data for list objects matching
@@ -1391,7 +1737,7 @@ type taggedMap struct {
 // Top-level slices are returned directly; nested slices under unrelated keys (e.g.
 // "prefix" inside a single prefix-set object) are only recursed into, never mistaken for listName.
 func extractListObjects(raw any, listName, keyLeaf string) []map[string]any {
-	tagged := extractListObjectsWithTag(raw, listName, keyLeaf, "")
+	tagged := extractListObjectsWithContext(raw, listName, keyLeaf, "", nil)
 	if len(tagged) == 0 {
 		return nil
 	}
@@ -1402,24 +1748,24 @@ func extractListObjects(raw any, listName, keyLeaf string) []map[string]any {
 	return out
 }
 
-func extractListObjectsWithTag(raw any, listName, keyLeaf, inheritedTag string) []taggedMap {
+func extractListObjectsWithContext(raw any, listName, keyLeaf, inheritedTag string, inheritedAncestors map[string]string) []taggedMap {
 	switch v := raw.(type) {
 	case []any:
 		out := make([]taggedMap, 0, len(v))
 		for _, item := range v {
 			if m, ok := item.(map[string]any); ok {
-				out = append(out, taggedMap{item: m, tag: inheritedTag})
+				out = append(out, taggedMap{item: m, tag: inheritedTag, ancestors: cloneStringMap(inheritedAncestors)})
 			}
 		}
 		return out
 	case map[string]any:
-		return extractListObjectsFromMap(v, listName, keyLeaf, inheritedTag)
+		return extractListObjectsFromMap(v, listName, keyLeaf, inheritedTag, inheritedAncestors)
 	default:
 		return nil
 	}
 }
 
-func extractListObjectsFromMap(v map[string]any, listName, keyLeaf, inheritedTag string) []taggedMap {
+func extractListObjectsFromMap(v map[string]any, listName, keyLeaf, inheritedTag string, inheritedAncestors map[string]string) []taggedMap {
 	// 1. Direct field match (ignoring optional YANG module prefix).
 	if field, ok := findField(v, listName); ok {
 		switch fv := field.(type) {
@@ -1427,17 +1773,17 @@ func extractListObjectsFromMap(v map[string]any, listName, keyLeaf, inheritedTag
 			out := make([]taggedMap, 0, len(fv))
 			for _, item := range fv {
 				if m, ok := item.(map[string]any); ok {
-					out = append(out, taggedMap{item: m, tag: inheritedTag})
+					out = append(out, taggedMap{item: m, tag: inheritedTag, ancestors: cloneStringMap(inheritedAncestors)})
 				}
 			}
 			return out
 		case map[string]any:
-			return []taggedMap{{item: fv, tag: inheritedTag}}
+			return []taggedMap{{item: fv, tag: inheritedTag, ancestors: cloneStringMap(inheritedAncestors)}}
 		}
 	}
 	// 2. If this map itself carries keyLeaf, treat it as a single list element.
 	if keyLeaf != "" && jsonString(v, keyLeaf) != "" {
-		return []taggedMap{{item: v, tag: inheritedTag}}
+		return []taggedMap{{item: v, tag: inheritedTag, ancestors: cloneStringMap(inheritedAncestors)}}
 	}
 	// 3. Recurse into nested container maps and ancestor list slices (such as
 	//    {"srl_nokia-network-instance:network-instance": [{"name": "default", "protocols": ...}]}),
@@ -1447,7 +1793,7 @@ func extractListObjectsFromMap(v map[string]any, listName, keyLeaf, inheritedTag
 		cleanKey := stripModulePrefix(k)
 		switch cv := child.(type) {
 		case map[string]any:
-			out = append(out, extractListObjectsFromMap(cv, listName, keyLeaf, inheritedTag)...)
+			out = append(out, extractListObjectsFromMap(cv, listName, keyLeaf, inheritedTag, inheritedAncestors)...)
 		case []any:
 			for _, elem := range cv {
 				em, ok := elem.(map[string]any)
@@ -1455,16 +1801,22 @@ func extractListObjectsFromMap(v map[string]any, listName, keyLeaf, inheritedTag
 					continue
 				}
 				childTag := inheritedTag
-				if childTag == "" {
-					if ancName := jsonString(em, "name"); ancName != "" {
+				childAncestors := cloneStringMap(inheritedAncestors)
+				ancVal := firstNonEmpty(jsonString(em, ancestorKeyLeaf(cleanKey)), jsonString(em, "name"))
+				if ancVal != "" && cleanKey != "" {
+					if childAncestors == nil {
+						childAncestors = make(map[string]string)
+					}
+					childAncestors[cleanKey] = ancVal
+					if childTag == "" {
 						if cleanKey == "network-instance" {
-							childTag = "ni: " + ancName
-						} else if cleanKey != "" {
-							childTag = cleanKey + ": " + ancName
+							childTag = "ni: " + ancVal
+						} else {
+							childTag = cleanKey + ": " + ancVal
 						}
 					}
 				}
-				out = append(out, extractListObjectsFromMap(em, listName, keyLeaf, childTag)...)
+				out = append(out, extractListObjectsFromMap(em, listName, keyLeaf, childTag, childAncestors)...)
 			}
 		}
 	}
@@ -1640,6 +1992,129 @@ func ancestorTag(elems []*gnmi.PathElem, terminalList string) string {
 	return ""
 }
 
+func extractBoundAncestors(p *gnmi.Path) map[string]string {
+	if p == nil || len(p.GetElem()) <= 1 {
+		return nil
+	}
+	out := make(map[string]string)
+	elems := p.GetElem()
+	for i := 0; i < len(elems)-1; i++ {
+		name := stripModulePrefix(elems[i].GetName())
+		for _, v := range elems[i].GetKey() {
+			if v != "" && v != "*" {
+				out[name] = v
+				break
+			}
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+func ancestorKeysFromElems(elems []*gnmi.PathElem, terminalList string) map[string]string {
+	if len(elems) == 0 {
+		return nil
+	}
+	var out map[string]string
+	for _, e := range elems {
+		name := stripModulePrefix(e.GetName())
+		if name == terminalList {
+			break
+		}
+		for _, v := range e.GetKey() {
+			if v != "" && v != "*" {
+				if out == nil {
+					out = make(map[string]string)
+				}
+				out[name] = v
+				break
+			}
+		}
+	}
+	return out
+}
+
+func matchesBoundScope(itemAncestors, boundScope map[string]string) bool {
+	if len(boundScope) == 0 {
+		return true
+	}
+	for k, want := range boundScope {
+		if got := itemAncestors[k]; got != "" && got != want {
+			return false
+		}
+	}
+	return true
+}
+
+func cloneStringMap(m map[string]string) map[string]string {
+	if len(m) == 0 {
+		return nil
+	}
+	cp := make(map[string]string, len(m))
+	for k, v := range m {
+		cp[k] = v
+	}
+	return cp
+}
+
+func mergeStringMaps(base, overlay map[string]string) map[string]string {
+	if len(base) == 0 && len(overlay) == 0 {
+		return nil
+	}
+	out := make(map[string]string, len(base)+len(overlay))
+	for k, v := range base {
+		out[k] = v
+	}
+	for k, v := range overlay {
+		if v != "" {
+			out[k] = v
+		}
+	}
+	return out
+}
+
+func tagFromAncestors(ancestorParts []string, ancestors map[string]string) string {
+	for _, seg := range ancestorParts {
+		if val := ancestors[seg]; val != "" {
+			if seg == "network-instance" {
+				return "ni: " + val
+			}
+			return seg + ": " + val
+		}
+	}
+	return ""
+}
+
+func buildConcreteItemPath(parentParts []string, ancestors map[string]string, listName, keyLeaf, keyVal string, item map[string]any) string {
+	if len(parentParts) == 0 || keyVal == "" {
+		return ""
+	}
+	elems := make([]*gnmi.PathElem, 0, len(parentParts))
+	for i, seg := range parentParts {
+		seg = stripModulePrefix(seg)
+		elem := &gnmi.PathElem{Name: seg}
+		if i < len(parentParts)-1 {
+			if ancVal := ancestors[seg]; ancVal != "" {
+				elem.Key = map[string]string{ancestorKeyLeaf(seg): ancVal}
+			}
+		} else {
+			keys := map[string]string{keyLeaf: keyVal}
+			if secKeys, ok := listSecondaryKeys[listName]; ok && item != nil {
+				for sk := range secKeys {
+					if sv := stripModulePrefix(jsonString(item, sk)); sv != "" {
+						keys[sk] = sv
+					}
+				}
+			}
+			elem.Key = keys
+		}
+		elems = append(elems, elem)
+	}
+	return formatGNMIPath(elems)
+}
+
 func copyMap(m map[string]any) map[string]any {
 	cp := make(map[string]any, len(m))
 	for k, v := range m {
@@ -1724,6 +2199,11 @@ func clonePrefixSet(ps model.PrefixSetInfo) model.PrefixSetInfo {
 
 func cloneCandidates(in []model.LeafRefCandidate) []model.LeafRefCandidate {
 	out := make([]model.LeafRefCandidate, len(in))
-	copy(out, in)
+	for i, c := range in {
+		out[i] = c
+		if len(c.PreviewLines) > 0 {
+			out[i].PreviewLines = append([]string(nil), c.PreviewLines...)
+		}
+	}
 	return out
 }

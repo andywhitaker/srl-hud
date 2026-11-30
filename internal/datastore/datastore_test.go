@@ -479,6 +479,90 @@ func defaultMockSRLinuxHandler(_ context.Context, req *gnmi.GetRequest) (*gnmi.G
 		}, nil
 
 	case "/network-instance/protocols/bgp/group":
+		niKey := p.GetElem()[0].GetKey()["name"]
+		groupKey := p.GetElem()[3].GetKey()["group-name"]
+
+		defaultGroups := []any{
+			map[string]any{
+				"group-name":    "SPINES",
+				"description":   "Underlay spine eBGP peers",
+				"peer-as":       65000,
+				"import-policy": []any{"IMPORT-SPINE"},
+				"export-policy": []any{"EXPORT-LOOPBACKS"},
+				"afi-safi": []any{
+					map[string]any{"afi-safi-name": "srl_nokia-common:ipv4-unicast", "admin-state": "enable"},
+					map[string]any{"afi-safi-name": "srl_nokia-common:ipv6-unicast", "admin-state": "enable"},
+				},
+			},
+			map[string]any{
+				"group-name":    "QUARANTINE",
+				"description":   "Quarantined peers",
+				"peer-as":       65099,
+				"import-policy": []any{"DENY-ALL"},
+				"export-policy": []any{"DENY-ALL"},
+				"afi-safi": []any{
+					map[string]any{"afi-safi-name": "srl_nokia-common:ipv4-unicast", "admin-state": "enable"},
+				},
+			},
+		}
+		custGroups := []any{
+			map[string]any{
+				"group-name":    "CUST-PEERS",
+				"description":   "Customer A CE peers",
+				"peer-as":       65100,
+				"import-policy": []any{"IMPORT-CUST"},
+				"export-policy": []any{"EXPORT-LOOPBACKS"},
+				"afi-safi": []any{
+					map[string]any{"afi-safi-name": "srl_nokia-common:ipv4-unicast", "admin-state": "enable"},
+				},
+			},
+		}
+
+		// Keyed single-group Get (used by GetObjectPreview).
+		if groupKey != "" && groupKey != "*" {
+			var pool []any
+			switch niKey {
+			case "default":
+				pool = defaultGroups
+			case "vrf-cust":
+				pool = custGroups
+			default:
+				return nil, status.Error(codes.NotFound, "network-instance not found")
+			}
+			for _, rawGrp := range pool {
+				gm := rawGrp.(map[string]any)
+				if gm["group-name"] == groupKey {
+					return &gnmi.GetResponse{
+						Notification: []*gnmi.Notification{{
+							Update: []*gnmi.Update{{Path: p, Val: mustJSON(gm)}},
+						}},
+					}, nil
+				}
+			}
+			return nil, status.Error(codes.NotFound, "bgp group not found")
+		}
+
+		// Scoped list Get for a specific network-instance.
+		if niKey != "" && niKey != "*" {
+			var groups []any
+			switch niKey {
+			case "default":
+				groups = defaultGroups
+			case "vrf-cust":
+				groups = custGroups
+			default:
+				return nil, status.Error(codes.NotFound, "no bgp groups in network-instance")
+			}
+			return &gnmi.GetResponse{
+				Notification: []*gnmi.Notification{{
+					Update: []*gnmi.Update{{
+						Path: p,
+						Val:  mustJSON(map[string]any{"srl_nokia-bgp:group": groups}),
+					}},
+				}},
+			}, nil
+		}
+
 		// Match real SR Linux 26.7.2 wildcard JSON_IETF response structure.
 		return &gnmi.GetResponse{
 			Notification: []*gnmi.Notification{{
@@ -491,10 +575,7 @@ func defaultMockSRLinuxHandler(_ context.Context, req *gnmi.GetRequest) (*gnmi.G
 									"name": "default",
 									"protocols": map[string]any{
 										"srl_nokia-bgp:bgp": map[string]any{
-											"group": []any{
-												map[string]any{"group-name": "SPINES", "description": "Underlay spine eBGP peers", "peer-as": 65000},
-												map[string]any{"group-name": "QUARANTINE", "description": "Quarantined peers", "peer-as": 65099},
-											},
+											"group": defaultGroups,
 										},
 									},
 								},
@@ -502,9 +583,7 @@ func defaultMockSRLinuxHandler(_ context.Context, req *gnmi.GetRequest) (*gnmi.G
 									"name": "vrf-cust",
 									"protocols": map[string]any{
 										"srl_nokia-bgp:bgp": map[string]any{
-											"group": []any{
-												map[string]any{"group-name": "CUST-PEERS", "description": "Customer A CE peers", "peer-as": 65100},
-											},
+											"group": custGroups,
 										},
 									},
 								},
@@ -512,6 +591,81 @@ func defaultMockSRLinuxHandler(_ context.Context, req *gnmi.GetRequest) (*gnmi.G
 						}),
 					},
 				},
+			}},
+		}, nil
+
+	case "/acl/ipv4-filter":
+		filters := []any{
+			map[string]any{
+				"name":        "EDGE-IN",
+				"description": "Edge ingress filter",
+				"entry": []any{
+					map[string]any{
+						"sequence-id": 10,
+						"description": "Allow BGP",
+						"match": map[string]any{
+							"protocol": "tcp",
+							"destination-port": map[string]any{
+								"value": 179,
+							},
+						},
+						"action": map[string]any{
+							"accept": map[string]any{},
+						},
+					},
+				},
+			},
+		}
+		if wantName := p.GetElem()[1].GetKey()["name"]; wantName != "" && wantName != "*" {
+			for _, rawF := range filters {
+				fm := rawF.(map[string]any)
+				if fm["name"] == wantName {
+					return &gnmi.GetResponse{
+						Notification: []*gnmi.Notification{{
+							Update: []*gnmi.Update{{Path: p, Val: mustJSON(fm)}},
+						}},
+					}, nil
+				}
+			}
+			return nil, status.Error(codes.NotFound, "acl filter not found")
+		}
+		return &gnmi.GetResponse{
+			Notification: []*gnmi.Notification{{
+				Update: []*gnmi.Update{{
+					Path: p,
+					Val:  mustJSON(map[string]any{"srl_nokia-acl:ipv4-filter": filters}),
+				}},
+			}},
+		}, nil
+
+	case "/system/tls/profile":
+		profiles := []any{
+			map[string]any{
+				"name":                "clab-profile",
+				"authenticate-client": false,
+				"key":                 "$aes1$ATBtS1chB4VxBm8=$28XJProG3Kw6IcSUcFcltP6hZ1g13ll4jBw9dHOzEArF8O8SgjAM5u5WJ3GuOP7LbektqnTGILbYKvXIa65mbDpwf",
+				"certificate":         "-----BEGIN CERTIFICATE-----\nMIID2DCCAsCgAwIBAgICBnowDQYJKoZIhvcNAQELBQAw\n-----END CERTIFICATE-----\n",
+			},
+		}
+		if wantName := p.GetElem()[2].GetKey()["name"]; wantName != "" && wantName != "*" {
+			for _, rawProf := range profiles {
+				pm := rawProf.(map[string]any)
+				if pm["name"] == wantName {
+					return &gnmi.GetResponse{
+						Notification: []*gnmi.Notification{{
+							Update: []*gnmi.Update{{Path: p, Val: mustJSON(pm)}},
+						}},
+					}, nil
+				}
+			}
+			return nil, status.Error(codes.NotFound, "tls profile not found")
+		}
+		return &gnmi.GetResponse{
+			Notification: []*gnmi.Notification{{
+				Update: []*gnmi.Update{{
+					Path: p,
+					Val:  mustJSON(map[string]any{"srl_nokia-tls:profile": profiles}),
+				}},
 			}},
 		}, nil
 
@@ -954,6 +1108,13 @@ func TestNoopProvider(t *testing.T) {
 	if err != nil || len(cands) != 0 {
 		t.Errorf("QueryLeafRefTargets = (%v, %v), want empty slice and nil err", cands, err)
 	}
+	scopedCands, err := np.QueryLeafRefTargetsScoped(ctx, "/network-instance/protocols/bgp/group/group-name", map[string]string{"network-instance": "vrf-cust"})
+	if err != nil || len(scopedCands) != 0 {
+		t.Errorf("QueryLeafRefTargetsScoped = (%v, %v), want empty slice and nil err", scopedCands, err)
+	}
+	if _, err := np.GetObjectPreview(ctx, "/network-instance[name=vrf-cust]/protocols/bgp/group[group-name=CUST-PEERS]"); err == nil {
+		t.Error("expected descriptive error from GetObjectPreview")
+	}
 	if _, err := np.GetRoutingPolicy(ctx, "IMPORT-SPINE"); err == nil {
 		t.Error("expected descriptive error from GetRoutingPolicy")
 	}
@@ -1027,6 +1188,385 @@ func TestParseGNMIPathFormats(t *testing.T) {
 				t.Errorf("parseGNMIPath(%q) elem[%d] = %q, want %q", tc.input, i, rendered, tc.want[i])
 			}
 		}
+	}
+}
+
+func TestBuildScopedParentPath(t *testing.T) {
+	pScoped := buildScopedParentPath("/network-instance/protocols/bgp/group", map[string]string{
+		"network-instance": "vrf-cust",
+		"neighbor":         "192.168.100.2", // not an ancestor of bgp/group, must be ignored
+	})
+	if got := formatGNMIPath(pScoped.GetElem()); got != "/network-instance[name=vrf-cust]/protocols/bgp/group" {
+		t.Fatalf("scoped path = %q, want /network-instance[name=vrf-cust]/protocols/bgp/group", got)
+	}
+
+	pWildcard := buildScopedParentPath("/network-instance/protocols/bgp/group", nil)
+	if got := formatGNMIPath(pWildcard.GetElem()); got != "/network-instance[name=*]/protocols/bgp/group" {
+		t.Fatalf("wildcard path = %q, want /network-instance[name=*]/protocols/bgp/group", got)
+	}
+
+	pGlobal := buildScopedParentPath("/system/tls/profile", map[string]string{
+		"network-instance": "vrf-cust",
+	})
+	if got := formatGNMIPath(pGlobal.GetElem()); got != "/system/tls/profile" {
+		t.Fatalf("global path = %q, want /system/tls/profile", got)
+	}
+}
+
+func TestScopedLeafRefQueriesAndCacheIsolation(t *testing.T) {
+	tmpDir := t.TempDir()
+	sock := filepath.Join(tmpDir, "sr_grpc_server_insecure-mgmt")
+	mock, cleanup := startMockGNMIUnixServer(t, sock, false, "admin", "pw")
+	defer cleanup()
+
+	p, err := Discover(Config{
+		SocketPath: sock,
+		Username:   "admin",
+		Password:   "pw",
+		CacheTTL:   5 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("Discover failed: %v", err)
+	}
+	defer p.Close()
+
+	ctx := context.Background()
+	target := "/network-instance/protocols/bgp/group/group-name"
+
+	// 1. Scoped to vrf-cust: ONLY CUST-PEERS returned, with ConcretePath and PreviewLines.
+	custCands, err := p.QueryLeafRefTargetsScoped(ctx, target, map[string]string{
+		"network-instance": "vrf-cust",
+		"neighbor":         "192.168.100.2",
+	})
+	if err != nil {
+		t.Fatalf("QueryLeafRefTargetsScoped(vrf-cust) failed: %v", err)
+	}
+	if len(custCands) != 1 || custCands[0].Value != "CUST-PEERS" {
+		t.Fatalf("vrf-cust candidates = %+v, want only CUST-PEERS", custCands)
+	}
+	wantCustPath := "/network-instance[name=vrf-cust]/protocols/bgp/group[group-name=CUST-PEERS]"
+	if custCands[0].ConcretePath != wantCustPath {
+		t.Errorf("CUST-PEERS ConcretePath = %q, want %q", custCands[0].ConcretePath, wantCustPath)
+	}
+	if custCands[0].Tag != "ni: vrf-cust" {
+		t.Errorf("CUST-PEERS Tag = %q, want %q", custCands[0].Tag, "ni: vrf-cust")
+	}
+	custPreview := strings.Join(custCands[0].PreviewLines, "\n")
+	for _, wantSub := range []string{
+		"afi-safi ipv4-unicast",
+		"  admin-state enable",
+		`description "Customer A CE peers"`,
+		"export-policy [ EXPORT-LOOPBACKS ]",
+		"import-policy [ IMPORT-CUST ]",
+		"peer-as 65100",
+	} {
+		if !strings.Contains(custPreview, wantSub) {
+			t.Errorf("CUST-PEERS preview missing %q:\n%s", wantSub, custPreview)
+		}
+	}
+
+	// 2. Scoped to default: ONLY QUARANTINE and SPINES (cache key isolated from vrf-cust!).
+	defCands, err := p.QueryLeafRefTargetsScoped(ctx, target, map[string]string{"network-instance": "default"})
+	if err != nil {
+		t.Fatalf("QueryLeafRefTargetsScoped(default) failed: %v", err)
+	}
+	if len(defCands) != 2 || defCands[0].Value != "QUARANTINE" || defCands[1].Value != "SPINES" {
+		t.Fatalf("default candidates = %+v, want [QUARANTINE, SPINES]", defCands)
+	}
+	if defCands[1].ConcretePath != "/network-instance[name=default]/protocols/bgp/group[group-name=SPINES]" {
+		t.Errorf("SPINES ConcretePath = %q", defCands[1].ConcretePath)
+	}
+	if !strings.Contains(strings.Join(defCands[1].PreviewLines, "\n"), "import-policy [ IMPORT-SPINE ]") {
+		t.Errorf("SPINES preview missing import-policy:\n%v", defCands[1].PreviewLines)
+	}
+
+	// 3. Cache hit + defensive deep-copy of PreviewLines.
+	callsBefore := mock.getCalls.Load()
+	custAgain, err := p.QueryLeafRefTargetsScoped(ctx, target, map[string]string{
+		"network-instance": "vrf-cust",
+		"neighbor":         "192.168.100.2",
+	})
+	if err != nil {
+		t.Fatalf("cached QueryLeafRefTargetsScoped failed: %v", err)
+	}
+	if mock.getCalls.Load() != callsBefore {
+		t.Fatalf("expected cache hit (0 new RPCs), got %d", mock.getCalls.Load()-callsBefore)
+	}
+	custAgain[0].PreviewLines[0] = "MUTATED"
+	custThird, _ := p.QueryLeafRefTargetsScoped(ctx, target, map[string]string{
+		"network-instance": "vrf-cust",
+		"neighbor":         "192.168.100.2",
+	})
+	if custThird[0].PreviewLines[0] == "MUTATED" {
+		t.Fatal("PreviewLines cache slice was mutated by caller")
+	}
+
+	// 4. Scoped to empty/nonexistent VRF: must return empty slice, NEVER leak other VRFs.
+	emptyCands, err := p.QueryLeafRefTargetsScoped(ctx, target, map[string]string{"network-instance": "vrf-empty"})
+	if err != nil {
+		t.Fatalf("QueryLeafRefTargetsScoped(vrf-empty) unexpected error: %v", err)
+	}
+	if len(emptyCands) != 0 {
+		t.Fatalf("expected 0 candidates for vrf-empty (no cross-VRF leak), got %+v", emptyCands)
+	}
+
+	// 5. Unscoped query returns all 3 groups from both VRFs (isolated cache key from scoped).
+	allCands, err := p.QueryLeafRefTargets(ctx, target)
+	if err != nil {
+		t.Fatalf("unscoped QueryLeafRefTargets failed: %v", err)
+	}
+	if len(allCands) != 3 {
+		t.Fatalf("expected 3 unscoped BGP groups, got %d: %+v", len(allCands), allCands)
+	}
+
+	// 6. Verify ConcretePath & PreviewLines on specialized helpers (interfaces, subinterfaces, policies, prefix-sets).
+	for _, tc := range []struct {
+		path           string
+		wantValue      string
+		wantPath       string
+		wantPreviewSub string
+	}{
+		{
+			path:           "/interface/name",
+			wantValue:      "ethernet-1/1",
+			wantPath:       "/interface[name=ethernet-1/1]",
+			wantPreviewSub: "port-speed 25G",
+		},
+		{
+			path:           "/interface/subinterface/name",
+			wantValue:      "ethernet-1/1.0",
+			wantPath:       "/interface[name=ethernet-1/1]/subinterface[index=0]",
+			wantPreviewSub: "10.0.1.1/31",
+		},
+		{
+			path:           "/routing-policy/policy/name",
+			wantValue:      "IMPORT-SPINE",
+			wantPath:       "/routing-policy/policy[name=IMPORT-SPINE]",
+			wantPreviewSub: "prefix-set FABRIC-UNDERLAY",
+		},
+		{
+			path:           "/routing-policy/prefix-set/name",
+			wantValue:      "FABRIC-UNDERLAY",
+			wantPath:       "/routing-policy/prefix-set[name=FABRIC-UNDERLAY]",
+			wantPreviewSub: "mask-length-range 24..31",
+		},
+		{
+			path:           "/acl/ipv4-filter/name",
+			wantValue:      "EDGE-IN",
+			wantPath:       "/acl/ipv4-filter[name=EDGE-IN]",
+			wantPreviewSub: "entry 10",
+		},
+		{
+			path:           "/system/tls/profile/name",
+			wantValue:      "clab-profile",
+			wantPath:       "/system/tls/profile[name=clab-profile]",
+			wantPreviewSub: "authenticate-client false",
+		},
+	} {
+		cands, err := p.QueryLeafRefTargets(ctx, tc.path)
+		if err != nil {
+			t.Fatalf("QueryLeafRefTargets(%s) failed: %v", tc.path, err)
+		}
+		var found *model.LeafRefCandidate
+		for i := range cands {
+			if cands[i].Value == tc.wantValue {
+				found = &cands[i]
+				break
+			}
+		}
+		if found == nil {
+			t.Fatalf("QueryLeafRefTargets(%s) missing candidate %q", tc.path, tc.wantValue)
+		}
+		if found.ConcretePath != tc.wantPath {
+			t.Errorf("%s (%s) ConcretePath = %q, want %q", tc.path, tc.wantValue, found.ConcretePath, tc.wantPath)
+		}
+		joined := strings.Join(found.PreviewLines, "\n")
+		if !strings.Contains(joined, tc.wantPreviewSub) {
+			t.Errorf("%s (%s) PreviewLines missing %q:\n%s", tc.path, tc.wantValue, tc.wantPreviewSub, joined)
+		}
+	}
+}
+
+func TestFormatObjectPreview(t *testing.T) {
+	// 1. BGP group with YANG module prefixes, leaf-lists, and nested list.
+	bgpObj := map[string]any{
+		"group-name":                  "SPINES",
+		"description":                 "Underlay spine eBGP peers",
+		"peer-as":                     float64(65000),
+		"srl_nokia-bgp:import-policy": []any{"IMPORT-SPINE"},
+		"srl_nokia-bgp:export-policy": []any{"EXPORT-LOOPBACKS"},
+		"afi-safi": []any{
+			map[string]any{
+				"afi-safi-name": "srl_nokia-common:ipv4-unicast",
+				"admin-state":   "enable",
+			},
+		},
+	}
+	gotBGP := strings.Join(formatObjectPreview(bgpObj, "group-name"), "\n")
+	wantBGP := strings.Join([]string{
+		"afi-safi ipv4-unicast",
+		"  admin-state enable",
+		`description "Underlay spine eBGP peers"`,
+		"export-policy [ EXPORT-LOOPBACKS ]",
+		"import-policy [ IMPORT-SPINE ]",
+		"peer-as 65000",
+	}, "\n")
+	if gotBGP != wantBGP {
+		t.Errorf("BGP preview mismatch:\ngot:\n%s\nwant:\n%s", gotBGP, wantBGP)
+	}
+
+	// 2. ACL filter with nested entry list and empty presence container ("accept": {}).
+	aclObj := map[string]any{
+		"name":        "EDGE-IN",
+		"description": "Edge ingress",
+		"entry": []any{
+			map[string]any{
+				"sequence-id": float64(10),
+				"match": map[string]any{
+					"protocol": "tcp",
+				},
+				"action": map[string]any{
+					"accept": map[string]any{},
+				},
+			},
+		},
+	}
+	gotACL := strings.Join(formatObjectPreview(aclObj, "name"), "\n")
+	wantACL := strings.Join([]string{
+		`description "Edge ingress"`,
+		"entry 10",
+		"  action",
+		"    accept",
+		"  match",
+		"    protocol tcp",
+	}, "\n")
+	if gotACL != wantACL {
+		t.Errorf("ACL preview mismatch:\ngot:\n%s\nwant:\n%s", gotACL, wantACL)
+	}
+
+	// 3. Prefix-set object.
+	psObj := map[string]any{
+		"name": "FABRIC-UNDERLAY",
+		"prefix": []any{
+			map[string]any{"ip-prefix": "10.0.0.0/16", "mask-length-range": "24..31"},
+		},
+	}
+	gotPS := strings.Join(formatObjectPreview(psObj, "name"), "\n")
+	wantPS := "prefix 10.0.0.0/16\n  mask-length-range 24..31"
+	if gotPS != wantPS {
+		t.Errorf("Prefix-set preview mismatch:\ngot:\n%s\nwant:\n%s", gotPS, wantPS)
+	}
+
+	// 4. TLS profile with multi-line PEM certificate and very long encrypted key.
+	tlsObj := map[string]any{
+		"name":                "clab-profile",
+		"authenticate-client": false,
+		"certificate":         "-----BEGIN CERTIFICATE-----\nLINE2\n-----END CERTIFICATE-----\n",
+		"key":                 "$aes1$" + strings.Repeat("A", 120),
+	}
+	tlsLines := formatObjectPreview(tlsObj, "name")
+	if len(tlsLines) != 3 {
+		t.Fatalf("expected 3 concise lines for TLS profile, got %d: %v", len(tlsLines), tlsLines)
+	}
+	if !strings.Contains(tlsLines[1], "-----BEGIN CERTIFICATE-----...") {
+		t.Errorf("expected single-line truncated cert, got %q", tlsLines[1])
+	}
+	if !strings.HasSuffix(tlsLines[2], "...") || len(tlsLines[2]) > maxPreviewScalarLen+10 {
+		t.Errorf("expected truncated key line, got %q", tlsLines[2])
+	}
+
+	// 5. Truncation cap at maxPreviewLines (~28 lines) with "... (+N more lines)".
+	hugeObj := make(map[string]any, 40)
+	for i := 0; i < 40; i++ {
+		hugeObj[strings.Repeat("k", 1)+string(rune('a'+(i/26)))+string(rune('a'+(i%26)))] = i
+	}
+	hugeLines := formatObjectPreview(hugeObj)
+	if len(hugeLines) != maxPreviewLines {
+		t.Fatalf("expected capped length %d, got %d", maxPreviewLines, len(hugeLines))
+	}
+	wantTrailer := "... (+13 more lines)"
+	if hugeLines[maxPreviewLines-1] != wantTrailer {
+		t.Errorf("trailer = %q, want %q", hugeLines[maxPreviewLines-1], wantTrailer)
+	}
+}
+
+func TestGetObjectPreview(t *testing.T) {
+	tmpDir := t.TempDir()
+	sock := filepath.Join(tmpDir, "sr_grpc_server_insecure-mgmt")
+	mock, cleanup := startMockGNMIUnixServer(t, sock, false, "admin", "pw")
+	defer cleanup()
+
+	p, err := Discover(Config{
+		SocketPath: sock,
+		Username:   "admin",
+		Password:   "pw",
+		CacheTTL:   5 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("Discover failed: %v", err)
+	}
+	defer p.Close()
+
+	ctx := context.Background()
+
+	// 1. Concrete bracket gNMI path for BGP group.
+	bgpPath := "/network-instance[name=vrf-cust]/protocols/bgp/group[group-name=CUST-PEERS]"
+	lines, err := p.GetObjectPreview(ctx, bgpPath)
+	if err != nil {
+		t.Fatalf("GetObjectPreview(BGP group) failed: %v", err)
+	}
+	joined := strings.Join(lines, "\n")
+	for _, want := range []string{"peer-as 65100", "import-policy [ IMPORT-CUST ]", "afi-safi ipv4-unicast"} {
+		if !strings.Contains(joined, want) {
+			t.Errorf("GetObjectPreview(BGP group) missing %q:\n%s", want, joined)
+		}
+	}
+
+	// Verify cache hit + defensive slice copy.
+	callsBefore := mock.getCalls.Load()
+	lines2, err := p.GetObjectPreview(ctx, bgpPath)
+	if err != nil {
+		t.Fatalf("cached GetObjectPreview failed: %v", err)
+	}
+	if mock.getCalls.Load() != callsBefore {
+		t.Fatalf("expected cache hit (0 new RPCs), got %d", mock.getCalls.Load()-callsBefore)
+	}
+	lines2[0] = "MUTATED"
+	lines3, _ := p.GetObjectPreview(ctx, bgpPath)
+	if lines3[0] == "MUTATED" {
+		t.Fatal("GetObjectPreview cached slice was mutated by caller")
+	}
+
+	// 2. Space-delimited CLI concrete path.
+	cliLines, err := p.GetObjectPreview(ctx, "/network-instance default protocols bgp group SPINES")
+	if err != nil {
+		t.Fatalf("GetObjectPreview(CLI path) failed: %v", err)
+	}
+	if !strings.Contains(strings.Join(cliLines, "\n"), "peer-as 65000") {
+		t.Errorf("unexpected CLI path preview:\n%v", cliLines)
+	}
+
+	// 3. TLS profile.
+	tlsLines, err := p.GetObjectPreview(ctx, "/system/tls/profile[name=clab-profile]")
+	if err != nil {
+		t.Fatalf("GetObjectPreview(TLS profile) failed: %v", err)
+	}
+	if !strings.Contains(strings.Join(tlsLines, "\n"), "authenticate-client false") {
+		t.Errorf("unexpected TLS profile preview:\n%v", tlsLines)
+	}
+
+	// 4. ACL filter.
+	aclLines, err := p.GetObjectPreview(ctx, "/acl/ipv4-filter[name=EDGE-IN]")
+	if err != nil {
+		t.Fatalf("GetObjectPreview(ACL filter) failed: %v", err)
+	}
+	if !strings.Contains(strings.Join(aclLines, "\n"), "entry 10") {
+		t.Errorf("unexpected ACL preview:\n%v", aclLines)
+	}
+
+	// 5. Missing path returns error.
+	if _, err := p.GetObjectPreview(ctx, "/network-instance[name=vrf-cust]/protocols/bgp/group[group-name=NOPE]"); err == nil {
+		t.Fatal("expected error for nonexistent BGP group")
 	}
 }
 
@@ -1115,7 +1655,53 @@ func TestLiveSRLinux(t *testing.T) {
 	if err != nil || len(bgpCands) < 3 {
 		t.Fatalf("live QueryLeafRefTargets(bgp group) failed: len=%d cands=%+v err=%v", len(bgpCands), bgpCands, err)
 	}
-	t.Logf("  LeafRef /network-instance/protocols/bgp/group/group-name: %+v", bgpCands)
+	t.Logf("  LeafRef unscoped /network-instance/protocols/bgp/group/group-name: %d candidates", len(bgpCands))
+
+	// 4b. Scoped QueryLeafRefTargetsScoped: vrf-cust -> ONLY CUST-PEERS, default -> ONLY QUARANTINE & SPINES.
+	vrfCustGroups, err := p.QueryLeafRefTargetsScoped(ctx, "/network-instance/protocols/bgp/group/group-name", map[string]string{
+		"network-instance": "vrf-cust",
+	})
+	if err != nil {
+		t.Fatalf("live QueryLeafRefTargetsScoped(vrf-cust) failed: %v", err)
+	}
+	if len(vrfCustGroups) != 1 || vrfCustGroups[0].Value != "CUST-PEERS" {
+		t.Fatalf("live vrf-cust scoped groups = %+v, want ONLY [CUST-PEERS]", vrfCustGroups)
+	}
+	if len(vrfCustGroups[0].PreviewLines) == 0 || vrfCustGroups[0].ConcretePath == "" {
+		t.Errorf("live CUST-PEERS missing PreviewLines or ConcretePath: %+v", vrfCustGroups[0])
+	}
+	t.Logf("  Scoped vrf-cust BGP groups: value=%s path=%s tag=%q\n    %s",
+		vrfCustGroups[0].Value, vrfCustGroups[0].ConcretePath, vrfCustGroups[0].Tag,
+		strings.Join(vrfCustGroups[0].PreviewLines, "\n    "))
+
+	defGroups, err := p.QueryLeafRefTargetsScoped(ctx, "/network-instance/protocols/bgp/group/group-name", map[string]string{
+		"network-instance": "default",
+	})
+	if err != nil {
+		t.Fatalf("live QueryLeafRefTargetsScoped(default) failed: %v", err)
+	}
+	if len(defGroups) != 2 || defGroups[0].Value != "QUARANTINE" || defGroups[1].Value != "SPINES" {
+		t.Fatalf("live default scoped groups = %+v, want ONLY [QUARANTINE, SPINES]", defGroups)
+	}
+	t.Logf("  Scoped default BGP groups: [%s, %s] (SPINES path=%s, %d preview lines)",
+		defGroups[0].Value, defGroups[1].Value, defGroups[1].ConcretePath, len(defGroups[1].PreviewLines))
+
+	// 4c. GetObjectPreview on concrete BGP group and TLS profile.
+	bgpPreview, err := p.GetObjectPreview(ctx, "/network-instance[name=vrf-cust]/protocols/bgp/group[group-name=CUST-PEERS]")
+	if err != nil || len(bgpPreview) == 0 {
+		t.Fatalf("live GetObjectPreview(CUST-PEERS) failed: lines=%v err=%v", bgpPreview, err)
+	}
+	t.Logf("  GetObjectPreview(CUST-PEERS):\n    %s", strings.Join(bgpPreview, "\n    "))
+
+	tlsPreview, err := p.GetObjectPreview(ctx, "/system/tls/server-profile[name=clab-profile]")
+	if err != nil {
+		// SR Linux 26.x uses /system/tls/profile[name=clab-profile]; fall back if server-profile is absent.
+		tlsPreview, err = p.GetObjectPreview(ctx, "/system/tls/profile[name=clab-profile]")
+	}
+	if err != nil || len(tlsPreview) == 0 {
+		t.Fatalf("live GetObjectPreview(clab-profile) failed: lines=%v err=%v", tlsPreview, err)
+	}
+	t.Logf("  GetObjectPreview(clab-profile):\n    %s", strings.Join(tlsPreview, "\n    "))
 
 	// 5. GetStateValue
 	for _, path := range []string{

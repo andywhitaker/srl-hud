@@ -62,8 +62,17 @@ type (
 	genericLeafRefLoadedMsg struct {
 		seq        uint64
 		targetPath string
+		cacheKey   string
+		scopeKeys  map[string]string
 		items      []model.LeafRefCandidate
 		err        error
+	}
+
+	objectPreviewLoadedMsg struct {
+		seq          uint64
+		concretePath string
+		lines        []string
+		err          error
 	}
 
 	stateValueLoadedMsg struct {
@@ -88,13 +97,14 @@ type resolvedContext struct {
 	SchemaPath    string
 	Node          *model.SchemaNode
 	LeafRefTarget string
+	ScopeKeys     map[string]string
 	ViewKind      HUDViewKind
 	FilterToken   string
 	GNMIPath      string
 }
 
 // resolveActiveContext maps a parsed CLIContext against SchemaIndex to determine
-// the active YANG node, any active leafref target, filter token, and HUD view kind.
+// the active YANG node, any active leafref target, ancestor scope keys, filter token, and HUD view kind.
 func resolveActiveContext(cliCtx model.CLIContext, schema model.SchemaIndex) resolvedContext {
 	res := resolvedContext{
 		SchemaPath: "/",
@@ -117,11 +127,13 @@ func resolveActiveContext(cliCtx model.CLIContext, schema model.SchemaIndex) res
 	res.Node = node
 
 	leafRefTarget := ""
+	leafRefRawPath := ""
 	expectingListKey := false
 
 	// 1. Direct leaf/leaf-list with LeafRefTarget.
 	if node != nil && node.LeafRefTarget != "" {
 		leafRefTarget = model.NormalizePath(node.LeafRefTarget)
+		leafRefRawPath = node.LeafRefRawPath
 	}
 
 	// 2. List whose primary key leaf is a leafref (e.g. /network-instance/interface -> key leaf "name"
@@ -136,6 +148,7 @@ func resolveActiveContext(cliCtx model.CLIContext, schema model.SchemaIndex) res
 			// Activate when no key has been completed yet, OR when user is actively typing the key token.
 			if keyVal == "" || (!cliCtx.TrailingSpace && cliCtx.CurrentToken == keyVal) {
 				leafRefTarget = model.NormalizePath(keyNode.LeafRefTarget)
+				leafRefRawPath = keyNode.LeafRefRawPath
 				expectingListKey = true
 			}
 		}
@@ -147,6 +160,7 @@ func resolveActiveContext(cliCtx model.CLIContext, schema model.SchemaIndex) res
 	}
 
 	res.LeafRefTarget = leafRefTarget
+	res.ScopeKeys = computeLeafRefScopeKeys(res.SchemaPath, leafRefTarget, leafRefRawPath, norm.KeyValues)
 	res.ViewKind = classifyLeafRefView(leafRefTarget)
 
 	// Determine live filter token (only when user is typing a value/key, NOT when typing the schema keyword itself).
@@ -185,10 +199,208 @@ func inferHeuristicLeafRef(schemaPath string, norm parser.NormalizedPath, cliCtx
 		return "/routing-policy/policy/name", false
 	case strings.HasSuffix(schemaPath, "/prefix-set"):
 		return "/routing-policy/prefix-set/name", false
+	case strings.HasSuffix(schemaPath, "/community-set"):
+		return "/routing-policy/community-set/name", false
+	case strings.HasSuffix(schemaPath, "/as-path-set"):
+		return "/routing-policy/as-path-set/name", false
 	case strings.HasSuffix(schemaPath, "/peer-group"):
 		return "/network-instance/protocols/bgp/group/group-name", false
+	case strings.HasSuffix(schemaPath, "/tls-profile"):
+		return "/system/tls/profile/name", false
+	case strings.HasSuffix(schemaPath, "/ipv4-filter"):
+		return "/acl/ipv4-filter/name", false
+	case strings.HasSuffix(schemaPath, "/ipv6-filter"):
+		return "/acl/ipv6-filter/name", false
+	case strings.HasSuffix(schemaPath, "/acl-filter"):
+		return "/acl/acl-filter/name", false
 	}
 	return "", false
+}
+
+func splitNormalizedPath(p string) []string {
+	norm := strings.Trim(model.NormalizePath(p), "/")
+	if norm == "" {
+		return nil
+	}
+	return strings.Split(norm, "/")
+}
+
+// computeLeafRefScopeKeys extracts enclosing ancestor list keys from keyValues whenever
+// a leafref is relative (LeafRefRawPath does not start with "/") or its normalized target
+// shares leading ancestor segments with schemaPath (e.g. /network-instance/protocols/bgp/neighbor/peer-group
+// targeting /network-instance/protocols/bgp/group/group-name shares "network-instance").
+func computeLeafRefScopeKeys(schemaPath, leafRefTarget, leafRefRawPath string, keyValues map[string]string) map[string]string {
+	if leafRefTarget == "" || len(keyValues) == 0 {
+		return nil
+	}
+	targetParts := splitNormalizedPath(leafRefTarget)
+	if len(targetParts) < 3 {
+		// Target has no ancestor segments before its terminal list (e.g. "/network-instance/name").
+		return nil
+	}
+	targetAncestors := targetParts[:len(targetParts)-2]
+	srcParts := splitNormalizedPath(schemaPath)
+
+	commonLen := 0
+	for commonLen < len(srcParts) && commonLen < len(targetAncestors) && srcParts[commonLen] == targetAncestors[commonLen] {
+		commonLen++
+	}
+
+	rawTrim := strings.TrimSpace(leafRefRawPath)
+	isRelative := rawTrim != "" && !strings.HasPrefix(rawTrim, "/")
+
+	scope := make(map[string]string)
+	for i := 0; i < commonLen; i++ {
+		seg := targetAncestors[i]
+		if v := strings.TrimSpace(keyValues[seg]); v != "" {
+			scope[seg] = v
+		}
+	}
+	if isRelative {
+		for i := commonLen; i < len(targetAncestors); i++ {
+			seg := targetAncestors[i]
+			if v := strings.TrimSpace(keyValues[seg]); v != "" {
+				scope[seg] = v
+			}
+		}
+	}
+	if len(scope) == 0 {
+		return nil
+	}
+	return scope
+}
+
+func cloneScopeKeys(in map[string]string) map[string]string {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make(map[string]string, len(in))
+	for k, v := range in {
+		out[k] = v
+	}
+	return out
+}
+
+// formatScopeKey renders scopeKeys deterministically as "k1=v1,k2=v2" for cache keys and UI display.
+func formatScopeKey(scopeKeys map[string]string) string {
+	if len(scopeKeys) == 0 {
+		return ""
+	}
+	keys := make([]string, 0, len(scopeKeys))
+	for k, v := range scopeKeys {
+		if strings.TrimSpace(k) != "" && strings.TrimSpace(v) != "" {
+			keys = append(keys, k)
+		}
+	}
+	if len(keys) == 0 {
+		return ""
+	}
+	sort.Strings(keys)
+	parts := make([]string, 0, len(keys))
+	for _, k := range keys {
+		parts = append(parts, k+"="+strings.TrimSpace(scopeKeys[k]))
+	}
+	return strings.Join(parts, ",")
+}
+
+func makeGenericLeafRefCacheKey(targetPath string, scopeKeys map[string]string) string {
+	norm := model.NormalizePath(targetPath)
+	sk := formatScopeKey(scopeKeys)
+	if sk == "" {
+		return norm
+	}
+	return norm + "|" + sk
+}
+
+// resolveLeafRefObjectPath constructs the concrete gNMI object path for a referenced leafref
+// value (e.g. peer-group "SPINES" inside network-instance "default" ->
+// "/network-instance[name=default]/protocols/bgp/group[group-name=SPINES]").
+func resolveLeafRefObjectPath(
+	schemaPath, leafRefTarget, leafRefRawPath, refValue string,
+	keyValues map[string]string,
+	schema model.SchemaIndex,
+) string {
+	refValue = strings.TrimSpace(refValue)
+	if leafRefTarget == "" || refValue == "" {
+		return ""
+	}
+	parts := splitNormalizedPath(leafRefTarget)
+	if len(parts) < 2 {
+		return ""
+	}
+
+	keyLeaf := parts[len(parts)-1]
+	listParts := parts[:len(parts)-1]
+	scopeKeys := computeLeafRefScopeKeys(schemaPath, leafRefTarget, leafRefRawPath, keyValues)
+
+	out := make([]string, 0, len(listParts))
+	for i, seg := range listParts {
+		curSchema := "/" + strings.Join(listParts[:i+1], "/")
+		var segNode *model.SchemaNode
+		if schema != nil {
+			if n, ok := schema.Lookup(curSchema); ok {
+				segNode = n
+			}
+		}
+
+		// Terminal list node: bind the referenced value to keyLeaf (plus any secondary keys).
+		if i == len(listParts)-1 {
+			preds := []string{keyLeaf + "=" + refValue}
+			if segNode != nil && segNode.IsList() && len(segNode.Keys) > 1 {
+				for _, sk := range segNode.Keys {
+					if sk == keyLeaf {
+						continue
+					}
+					sv := ""
+					if keyValues != nil {
+						sv = strings.TrimSpace(keyValues[sk])
+					}
+					if sv == "" && sk == "type" {
+						low := strings.ToLower(schemaPath)
+						switch {
+						case strings.Contains(low, "ipv4"):
+							sv = "ipv4"
+						case strings.Contains(low, "ipv6"):
+							sv = "ipv6"
+						case strings.Contains(low, "mac"):
+							sv = "mac"
+						}
+					}
+					if sv == "" {
+						sv = "*"
+					}
+					preds = append(preds, sk+"="+sv)
+				}
+			}
+			out = append(out, seg+"["+strings.Join(preds, "][")+"]")
+			continue
+		}
+
+		// Ancestor segment: bind concrete key from scopeKeys if present, or "*" if it is a list.
+		if scopeVal := strings.TrimSpace(scopeKeys[seg]); scopeVal != "" {
+			ancKey := primaryKeyLeafForSegment(seg, segNode)
+			out = append(out, seg+"["+ancKey+"="+scopeVal+"]")
+			continue
+		}
+		if (segNode != nil && segNode.IsList()) || knownDefaultKeyName[seg] != "" {
+			ancKey := primaryKeyLeafForSegment(seg, segNode)
+			out = append(out, seg+"["+ancKey+"=*]")
+			continue
+		}
+		out = append(out, seg)
+	}
+
+	return "/" + strings.Join(out, "/")
+}
+
+func primaryKeyLeafForSegment(seg string, node *model.SchemaNode) string {
+	if node != nil && len(node.Keys) > 0 && node.Keys[0] != "" {
+		return node.Keys[0]
+	}
+	if k, ok := knownDefaultKeyName[seg]; ok && k != "" {
+		return k
+	}
+	return "name"
 }
 
 func classifyLeafRefView(targetPath string) HUDViewKind {
@@ -254,11 +466,16 @@ var knownDefaultKeyName = map[string]string{
 	"community-set":    "name",
 	"as-path-set":      "name",
 	"entry":            "sequence-id",
+	"acl-filter":       "name",
 	"ipv4-filter":      "name",
 	"ipv6-filter":      "name",
 	"route":            "prefix",
 	"next-hop-group":   "name",
 	"grpc-server":      "name",
+	"profile":          "name",
+	"server-profile":   "name",
+	"client-profile":   "name",
+	"tls-profile":      "name",
 }
 
 // buildGNMIPath converts concrete SR Linux CLI path segments into a standard gNMI path
@@ -482,15 +699,40 @@ func fetchPrefixSetCmd(provider model.DataProvider, name string) tea.Cmd {
 	}
 }
 
-func fetchGenericLeafRefCmd(provider model.DataProvider, seq uint64, targetPath string) tea.Cmd {
+func fetchGenericLeafRefCmd(provider model.DataProvider, seq uint64, targetPath string, scopeKeys map[string]string, cacheKey string) tea.Cmd {
 	if provider == nil || targetPath == "" {
+		return nil
+	}
+	clonedScope := cloneScopeKeys(scopeKeys)
+	return func() tea.Msg {
+		ctx, cancel := context.WithTimeout(context.Background(), fetchTimeout)
+		defer cancel()
+		items, err := provider.QueryLeafRefTargetsScoped(ctx, targetPath, clonedScope)
+		return genericLeafRefLoadedMsg{
+			seq:        seq,
+			targetPath: targetPath,
+			cacheKey:   cacheKey,
+			scopeKeys:  clonedScope,
+			items:      items,
+			err:        err,
+		}
+	}
+}
+
+func fetchObjectPreviewCmd(provider model.DataProvider, seq uint64, concretePath string) tea.Cmd {
+	if provider == nil || concretePath == "" {
 		return nil
 	}
 	return func() tea.Msg {
 		ctx, cancel := context.WithTimeout(context.Background(), fetchTimeout)
 		defer cancel()
-		items, err := provider.QueryLeafRefTargets(ctx, targetPath)
-		return genericLeafRefLoadedMsg{seq: seq, targetPath: targetPath, items: items, err: err}
+		lines, err := provider.GetObjectPreview(ctx, concretePath)
+		return objectPreviewLoadedMsg{
+			seq:          seq,
+			concretePath: concretePath,
+			lines:        lines,
+			err:          err,
+		}
 	}
 }
 

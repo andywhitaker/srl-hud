@@ -127,8 +127,40 @@ func newMockSchema() *mockSchemaIndex {
 		"/network-instance/protocols/bgp/neighbor/peer-group": {
 			Path: "/network-instance/protocols/bgp/neighbor/peer-group", Name: "peer-group", Module: "srl_nokia-bgp",
 			Kind: model.NodeKindLeaf, Config: true, DataType: "leafref",
-			LeafRefTarget: "/network-instance/protocols/bgp/group/group-name",
-			Description:   "Reference to a configured BGP peer-group.",
+			LeafRefTarget:  "/network-instance/protocols/bgp/group/group-name",
+			LeafRefRawPath: "../../group/group-name",
+			Description:    "Reference to a configured BGP peer-group.",
+		},
+		"/system": {
+			Path: "/system", Name: "system", Module: "srl_nokia-system",
+			Kind: model.NodeKindContainer, Config: true,
+			Children: []string{"/system/grpc-server", "/system/tls"},
+		},
+		"/system/grpc-server": {
+			Path: "/system/grpc-server", Name: "grpc-server", Module: "srl_nokia-grpc",
+			Kind: model.NodeKindList, Config: true, Keys: []string{"name"},
+			Children: []string{"/system/grpc-server/tls-profile"},
+		},
+		"/system/grpc-server/tls-profile": {
+			Path: "/system/grpc-server/tls-profile", Name: "tls-profile", Module: "srl_nokia-grpc",
+			Kind: model.NodeKindLeaf, Config: true, DataType: "leafref",
+			LeafRefTarget:  "/system/tls/profile/name",
+			LeafRefRawPath: "/system/tls/profile/name",
+			Description:    "TLS server profile bound to this gRPC server.",
+		},
+		"/system/tls": {
+			Path: "/system/tls", Name: "tls", Module: "srl_nokia-tls",
+			Kind: model.NodeKindContainer, Config: true,
+			Children: []string{"/system/tls/profile"},
+		},
+		"/system/tls/profile": {
+			Path: "/system/tls/profile", Name: "profile", Module: "srl_nokia-tls",
+			Kind: model.NodeKindList, Config: true, Keys: []string{"name"},
+			Children: []string{"/system/tls/profile/name"},
+		},
+		"/system/tls/profile/name": {
+			Path: "/system/tls/profile/name", Name: "name", Module: "srl_nokia-tls",
+			Kind: model.NodeKindLeaf, Config: true, DataType: "string",
 		},
 		"/routing-policy": {
 			Path: "/routing-policy", Name: "routing-policy", Module: "srl_nokia-routing-policy",
@@ -187,13 +219,19 @@ func (s *mockSchemaIndex) Stats() model.SchemaStats {
 }
 
 type mockDataProvider struct {
-	mu          sync.Mutex
-	connected   bool
-	interfaces  []model.InterfaceInfo
-	policies    []model.RoutingPolicyInfo
-	prefixSets  map[string]*model.PrefixSetInfo
-	leafRefs    map[string][]model.LeafRefCandidate
-	stateValues map[string]string
+	mu             sync.Mutex
+	connected      bool
+	interfaces     []model.InterfaceInfo
+	policies       []model.RoutingPolicyInfo
+	prefixSets     map[string]*model.PrefixSetInfo
+	leafRefs       map[string][]model.LeafRefCandidate
+	scopedLeafRefs map[string][]model.LeafRefCandidate
+	objectPreviews map[string][]string
+	stateValues    map[string]string
+
+	lastLeafRefTarget string
+	lastScopeKeys     map[string]string
+	previewCalls      []string
 }
 
 func newMockDataProvider() *mockDataProvider {
@@ -284,8 +322,93 @@ func newMockDataProvider() *mockDataProvider {
 		},
 		leafRefs: map[string][]model.LeafRefCandidate{
 			"/network-instance/protocols/bgp/group/group-name": {
-				{Value: "SPINES", Summary: "eBGP fabric spines (AS 65000)", Tag: "up"},
-				{Value: "QUARANTINE", Summary: "Maintenance isolation group", Tag: "down"},
+				{
+					Value:        "SPINES",
+					Summary:      "eBGP fabric spines (AS 65000)",
+					Tag:          "ni: default",
+					ConcretePath: "/network-instance[name=default]/protocols/bgp/group[group-name=SPINES]",
+					PreviewLines: []string{
+						"admin-state enable",
+						"description \"eBGP fabric spines\"",
+						"export-policy [ EXPORT-LOOPBACKS ]",
+						"import-policy [ IMPORT-SPINE ]",
+						"peer-as 65000",
+					},
+				},
+				{
+					Value:        "QUARANTINE",
+					Summary:      "Maintenance isolation group",
+					Tag:          "ni: default",
+					ConcretePath: "/network-instance[name=default]/protocols/bgp/group[group-name=QUARANTINE]",
+					PreviewLines: []string{
+						"admin-state disable",
+						"description \"Maintenance isolation group\"",
+						"export-policy [ DENY-ALL ]",
+					},
+				},
+			},
+		},
+		scopedLeafRefs: map[string][]model.LeafRefCandidate{
+			"/network-instance/protocols/bgp/group/group-name|network-instance=vrf-cust": {
+				{
+					Value:        "CUST-PEERS",
+					Summary:      "Customer A CE peers",
+					Tag:          "ni: vrf-cust",
+					ConcretePath: "/network-instance[name=vrf-cust]/protocols/bgp/group[group-name=CUST-PEERS]",
+					PreviewLines: []string{
+						"admin-state enable",
+						"afi-safi ipv4-unicast",
+						"  admin-state enable",
+						"description \"Customer A CE peers\"",
+						"export-policy [ EXPORT-LOOPBACKS ]",
+						"import-policy [ IMPORT-CUST ]",
+						"peer-as 65100",
+					},
+				},
+			},
+			"/network-instance/protocols/bgp/group/group-name|network-instance=default": {
+				{
+					Value:        "SPINES",
+					Summary:      "eBGP fabric spines (AS 65000)",
+					Tag:          "ni: default",
+					ConcretePath: "/network-instance[name=default]/protocols/bgp/group[group-name=SPINES]",
+					PreviewLines: []string{
+						"admin-state enable",
+						"description \"eBGP fabric spines\"",
+						"export-policy [ EXPORT-LOOPBACKS ]",
+						"import-policy [ IMPORT-SPINE ]",
+						"peer-as 65000",
+					},
+				},
+				{
+					Value:        "QUARANTINE",
+					Summary:      "Maintenance isolation group",
+					Tag:          "ni: default",
+					ConcretePath: "/network-instance[name=default]/protocols/bgp/group[group-name=QUARANTINE]",
+					PreviewLines: []string{
+						"admin-state disable",
+						"description \"Maintenance isolation group\"",
+					},
+				},
+			},
+		},
+		objectPreviews: map[string][]string{
+			"/network-instance[name=default]/protocols/bgp/group[group-name=SPINES]": {
+				"admin-state enable",
+				"description \"eBGP fabric spines\"",
+				"export-policy [ EXPORT-LOOPBACKS ]",
+				"import-policy [ IMPORT-SPINE ]",
+				"peer-as 65000",
+			},
+			"/network-instance[name=vrf-cust]/protocols/bgp/group[group-name=CUST-PEERS]": {
+				"admin-state enable",
+				"description \"Customer A CE peers\"",
+				"peer-as 65100",
+			},
+			"/system/tls/profile[name=clab-profile]": {
+				"authenticate-client false",
+				"certificate \"-----BEGIN CERTIFICATE-----...\"",
+				"key \"$aes$...\"",
 			},
 		},
 		stateValues: map[string]string{
@@ -343,9 +466,30 @@ func (d *mockDataProvider) GetPrefixSet(ctx context.Context, name string) (*mode
 }
 
 func (d *mockDataProvider) QueryLeafRefTargets(ctx context.Context, targetPath string) ([]model.LeafRefCandidate, error) {
+	return d.QueryLeafRefTargetsScoped(ctx, targetPath, nil)
+}
+
+func (d *mockDataProvider) QueryLeafRefTargetsScoped(ctx context.Context, targetPath string, scopeKeys map[string]string) ([]model.LeafRefCandidate, error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	return d.leafRefs[model.NormalizePath(targetPath)], nil
+	norm := model.NormalizePath(targetPath)
+	d.lastLeafRefTarget = norm
+	d.lastScopeKeys = cloneScopeKeys(scopeKeys)
+	scopedKey := makeGenericLeafRefCacheKey(norm, scopeKeys)
+	if items, ok := d.scopedLeafRefs[scopedKey]; ok {
+		return items, nil
+	}
+	return d.leafRefs[norm], nil
+}
+
+func (d *mockDataProvider) GetObjectPreview(ctx context.Context, concretePath string) ([]string, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.previewCalls = append(d.previewCalls, concretePath)
+	if lines, ok := d.objectPreviews[concretePath]; ok {
+		return append([]string(nil), lines...), nil
+	}
+	return nil, fmt.Errorf("no preview at %s", concretePath)
 }
 
 func (d *mockDataProvider) GetStateValue(ctx context.Context, concretePath string) (string, error) {
@@ -935,4 +1079,219 @@ func TestStartPTYSmoke(t *testing.T) {
 	}
 	lines, _, _ := extractScreenLines(emu)
 	t.Fatalf("expected 'srl-hud-pty-ok' in VT emulator screen, got:\n%s", strings.Join(lines, "\n"))
+}
+
+func TestLipglossColorProfilesEmitRealANSI(t *testing.T) {
+	for _, mode := range []string{"truecolor", "256"} {
+		m, err := NewModel(Config{
+			Schema:         newMockSchema(),
+			Data:           newMockDataProvider(),
+			InitialHUDOpen: true,
+			ColorMode:      mode,
+			Version:        "0.1.0",
+		})
+		if err != nil {
+			t.Fatalf("NewModel(%s): %v", mode, err)
+		}
+		m.Update(tea.WindowSizeMsg{Width: 120, Height: 36})
+		m.FeedVTOutput([]byte(
+			"--{ candidate shared default }--[ network-instance default ]--\r\n" +
+				"A:root@leaf1# interface ",
+		))
+		runCmd(m, m.EvaluateContextNow())
+
+		view := m.View()
+		if !strings.Contains(view, "\x1b[38;") && !strings.Contains(view, ";38;") {
+			t.Fatalf("mode=%s: expected real foreground ANSI SGR escape sequence (38;) in HUD output, got monochrome output", mode)
+		}
+		// termenv combines fg+bg into a single SGR sequence such as "\x1b[38;5;255;48;5;25;1m".
+		if !strings.Contains(view, "\x1b[48;") && !strings.Contains(view, ";48;") {
+			t.Fatalf("mode=%s: expected real background ANSI SGR escape sequence (48;) in HUD/footer output, got none", mode)
+		}
+	}
+
+	// Verify "none" mode emits ZERO ANSI color SGR escape sequences.
+	mono, err := NewModel(Config{
+		Schema:         newMockSchema(),
+		Data:           newMockDataProvider(),
+		InitialHUDOpen: true,
+		ColorMode:      "none",
+		Version:        "0.1.0",
+	})
+	if err != nil {
+		t.Fatalf("NewModel(none): %v", err)
+	}
+	mono.Update(tea.WindowSizeMsg{Width: 120, Height: 36})
+	mono.FeedVTOutput([]byte(
+		"--{ candidate shared default }--[ network-instance default ]--\r\n" +
+			"A:root@leaf1# interface ",
+	))
+	runCmd(mono, mono.EvaluateContextNow())
+
+	monoView := mono.View()
+	if strings.Contains(monoView, "\x1b[38;") || strings.Contains(monoView, "\x1b[48;") ||
+		strings.Contains(monoView, ";38;") || strings.Contains(monoView, ";48;") {
+		t.Fatalf("mode=none: expected zero ANSI color SGR sequences, but found color codes")
+	}
+}
+
+func TestScopedRelativeLeafRefAndObjectPreview(t *testing.T) {
+	dp := newMockDataProvider()
+	m, err := NewModel(Config{
+		Schema:         newMockSchema(),
+		Data:           dp,
+		InitialHUDOpen: true,
+		ColorMode:      "256",
+	})
+	if err != nil {
+		t.Fatalf("NewModel: %v", err)
+	}
+	m.Update(tea.WindowSizeMsg{Width: 140, Height: 40})
+
+	// 1. Inside network-instance vrf-cust -> scoped relative leafref for peer-group.
+	m.FeedVTOutput([]byte(
+		"--{ candidate shared default }--[ network-instance vrf-cust protocols bgp neighbor 192.168.100.2 ]--\r\n" +
+			"A:root@leaf1# peer-group ",
+	))
+	runCmd(m, m.EvaluateContextNow())
+
+	if m.ActiveView() != HUDViewGenericLeafRef {
+		t.Fatalf("expected HUDViewGenericLeafRef, got %v", m.ActiveView())
+	}
+	if dp.lastScopeKeys["network-instance"] != "vrf-cust" {
+		t.Fatalf("expected scopeKeys[network-instance]=vrf-cust, got %+v", dp.lastScopeKeys)
+	}
+
+	view := parser.StripANSI(m.View())
+	for _, want := range []string{
+		"Scope: network-instance=vrf-cust",
+		"CUST-PEERS",
+		"OBJECT PREVIEW: CUST-PEERS",
+		"/network-instance[name=vrf-cust]/protocols/bgp/",
+		"[group-name=CUST-PEERS]",
+		"peer-as 65100",
+		"import-policy [ IMPORT-CUST ]",
+	} {
+		if !strings.Contains(view, want) {
+			t.Errorf("vrf-cust HUD view missing %q:\n%s", want, view)
+		}
+	}
+	if strings.Contains(view, "SPINES") {
+		t.Errorf("vrf-cust HUD view must not leak default VRF candidate SPINES:\n%s", view)
+	}
+
+	// 2. Switch to network-instance default -> cache key changes and refreshes immediately!
+	m.FeedVTOutput([]byte(
+		"\x1b[2J\x1b[H" +
+			"--{ candidate shared default }--[ network-instance default protocols bgp neighbor 10.0.1.0 ]--\r\n" +
+			"A:root@leaf1# peer-group ",
+	))
+	runCmd(m, m.EvaluateContextNow())
+
+	if dp.lastScopeKeys["network-instance"] != "default" {
+		t.Fatalf("expected scopeKeys[network-instance]=default after switch, got %+v", dp.lastScopeKeys)
+	}
+	defaultView := parser.StripANSI(m.View())
+	for _, want := range []string{
+		"Scope: network-instance=default",
+		"SPINES",
+		"QUARANTINE",
+		"OBJECT PREVIEW: SPINES",
+		"peer-as 65000",
+	} {
+		if !strings.Contains(defaultView, want) {
+			t.Errorf("default VRF HUD view missing %q:\n%s", want, defaultView)
+		}
+	}
+	if strings.Contains(defaultView, "CUST-PEERS") {
+		t.Errorf("default VRF HUD view still contains stale CUST-PEERS:\n%s", defaultView)
+	}
+}
+
+func TestXRayGenericLeafRefObjectPreview(t *testing.T) {
+	dp := newMockDataProvider()
+	m, err := NewModel(Config{
+		Schema:         newMockSchema(),
+		Data:           dp,
+		InitialHUDOpen: false,
+		ColorMode:      "256",
+	})
+	if err != nil {
+		t.Fatalf("NewModel: %v", err)
+	}
+	m.Update(tea.WindowSizeMsg{Width: 140, Height: 40})
+
+	// Case 1: Scoped relative leafref click (`peer-group SPINES` inside `network-instance default`).
+	m.FeedVTOutput([]byte(
+		"--{ running }--[ network-instance default protocols bgp ]--\r\n" +
+			"A:root@leaf1# info\r\n" +
+			"    neighbor 10.0.1.0 {\r\n" +
+			"        peer-group SPINES\r\n" +
+			"    }\r\n" +
+			"--{ running }--[ network-instance default protocols bgp ]--\r\n" +
+			"A:root@leaf1# ",
+	))
+	runCmd(m, m.EvaluateContextNow())
+
+	// Click on "SPINES" on row 3.
+	_, cmd := m.Update(tea.MouseMsg{
+		X:      21,
+		Y:      3,
+		Button: tea.MouseButtonLeft,
+		Action: tea.MouseActionPress,
+	})
+	runCmd(m, cmd)
+
+	wantSpinePath := "/network-instance[name=default]/protocols/bgp/group[group-name=SPINES]"
+	if len(dp.previewCalls) == 0 || dp.previewCalls[len(dp.previewCalls)-1] != wantSpinePath {
+		t.Fatalf("expected GetObjectPreview(%q), got calls=%v", wantSpinePath, dp.previewCalls)
+	}
+	view := parser.StripANSI(m.View())
+	for _, want := range []string{
+		"OBJECT PREVIEW: SPINES",
+		"/network-instance[name=default]/protocols/bgp/group",
+		"[group-name=SPINES]",
+		"peer-as 65000",
+		"import-policy [ IMPORT-SPINE ]",
+	} {
+		if !strings.Contains(view, want) {
+			t.Errorf("X-Ray view for peer-group SPINES missing %q:\n%s", want, view)
+		}
+	}
+
+	// Case 2: Absolute generic leafref click (`tls-profile clab-profile` inside `system grpc-server mgmt`).
+	m.FeedVTOutput([]byte(
+		"\x1b[2J\x1b[H" +
+			"--{ running }--[ system grpc-server mgmt ]--\r\n" +
+			"A:root@leaf1# info\r\n" +
+			"    admin-state enable\r\n" +
+			"    tls-profile clab-profile\r\n" +
+			"--{ running }--[ system grpc-server mgmt ]--\r\n" +
+			"A:root@leaf1# ",
+	))
+	runCmd(m, m.EvaluateContextNow())
+
+	// Click on "clab-profile" on row 3.
+	_, cmd2 := m.Update(tea.MouseMsg{
+		X:      20,
+		Y:      3,
+		Button: tea.MouseButtonLeft,
+		Action: tea.MouseActionPress,
+	})
+	runCmd(m, cmd2)
+
+	wantTLSPath := "/system/tls/profile[name=clab-profile]"
+	if dp.previewCalls[len(dp.previewCalls)-1] != wantTLSPath {
+		t.Fatalf("expected GetObjectPreview(%q), got calls=%v", wantTLSPath, dp.previewCalls)
+	}
+	view2 := parser.StripANSI(m.View())
+	for _, want := range []string{
+		"OBJECT PREVIEW: clab-profile",
+		wantTLSPath,
+		"authenticate-client false",
+	} {
+		if !strings.Contains(view2, want) {
+			t.Errorf("X-Ray view for tls-profile clab-profile missing %q:\n%s", want, view2)
+		}
+	}
 }

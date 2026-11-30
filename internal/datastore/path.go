@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"net/netip"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 
@@ -31,11 +32,13 @@ var listPrimaryKey = map[string]string{
 	"route":             "prefix",
 	"next-hop-group":    "name",
 	"next-hop":          "index",
+	"acl-filter":        "name",
 	"ipv4-filter":       "name",
 	"ipv6-filter":       "name",
 	"entry":             "sequence-id",
 	"grpc-server":       "name",
 	"tls-profile":       "name",
+	"profile":           "name",
 	"server-profile":    "name",
 	"client-profile":    "name",
 	"user":              "username",
@@ -60,6 +63,9 @@ var listSecondaryKeys = map[string]map[string]bool{
 	"prefix": {
 		"mask-length-range": true,
 	},
+	"acl-filter": {
+		"type": true,
+	},
 }
 
 // knownAncestorsWithWildcard defines normalized ancestor list segments that should carry
@@ -72,6 +78,7 @@ var knownListNodes = map[string]string{
 	"prefix-set":       "name",
 	"group":            "group-name",
 	"neighbor":         "peer-address",
+	"acl-filter":       "name",
 	"ipv4-filter":      "name",
 	"ipv6-filter":      "name",
 	"tunnel-interface": "name",
@@ -335,6 +342,10 @@ func isObviousChildContainer(listName, next string) bool {
 		return next == "afi-safi" || next == "timers" || next == "transport" || next == "import-policy" || next == "export-policy"
 	case "neighbor":
 		return next == "afi-safi" || next == "timers" || next == "transport" || next == "peer-group"
+	case "profile":
+		return next == "key" || next == "certificate" || next == "authenticate-client"
+	case "acl-filter":
+		return next == "entry" || next == "type" || next == "description" || next == "statistics-per-entry"
 	}
 	return false
 }
@@ -379,11 +390,14 @@ func stripModulePrefix(s string) string {
 	return s[idx+1:]
 }
 
-// buildWildcardParentPath constructs a gNMI path for a normalized list path
-// (e.g. "/network-instance/protocols/bgp/group" -> /network-instance[name=*]/protocols/bgp/group)
-// so SR Linux gNMI returns entries across all ancestor instances.
-func buildWildcardParentPath(normParentPath string) *gnmi.Path {
-	trimmed := strings.Trim(normParentPath, "/")
+// buildScopedParentPath constructs a gNMI path for a normalized list path
+// (e.g. "/network-instance/protocols/bgp/group"), binding concrete ancestor list keys
+// from scopeKeys when provided (e.g. scopeKeys["network-instance"] = "vrf-cust" ->
+// /network-instance[name=vrf-cust]/protocols/bgp/group) and falling back to wildcard "*"
+// for unscoped ancestor list segments. The terminal list segment itself is left unkeyed
+// so SR Linux gNMI returns all entries in that list.
+func buildScopedParentPath(parentPathStr string, scopeKeys map[string]string) *gnmi.Path {
+	trimmed := strings.Trim(parentPathStr, "/")
 	if trimmed == "" {
 		return &gnmi.Path{}
 	}
@@ -392,16 +406,67 @@ func buildWildcardParentPath(normParentPath string) *gnmi.Path {
 	for i, p := range parts {
 		p = stripModulePrefix(p)
 		elem := &gnmi.PathElem{Name: p}
-		// Add wildcard key on ancestor list nodes (not on the terminal list itself,
-		// because querying the terminal list directly returns the full JSON array).
+		// Add concrete scope key or wildcard key on ancestor list nodes only
+		// (excluding the terminal list itself).
 		if i < len(parts)-1 {
-			if keyLeaf, ok := knownListNodes[p]; ok {
+			if scopeVal := strings.TrimSpace(scopeKeys[p]); scopeVal != "" {
+				elem.Key = map[string]string{ancestorKeyLeaf(p): scopeVal}
+			} else if keyLeaf, ok := knownListNodes[p]; ok {
 				elem.Key = map[string]string{keyLeaf: "*"}
 			}
 		}
 		elems = append(elems, elem)
 	}
 	return &gnmi.Path{Elem: elems}
+}
+
+func ancestorKeyLeaf(listName string) string {
+	if k, ok := knownListNodes[listName]; ok {
+		return k
+	}
+	if k, ok := listPrimaryKey[listName]; ok {
+		return k
+	}
+	return "name"
+}
+
+// buildWildcardParentPath constructs a gNMI path for a normalized list path
+// (e.g. "/network-instance/protocols/bgp/group" -> /network-instance[name=*]/protocols/bgp/group)
+// so SR Linux gNMI returns entries across all ancestor instances.
+func buildWildcardParentPath(normParentPath string) *gnmi.Path {
+	return buildScopedParentPath(normParentPath, nil)
+}
+
+// formatGNMIPath renders a slice of gNMI PathElems into canonical bracket syntax,
+// e.g. "/network-instance[name=vrf-cust]/protocols/bgp/group[group-name=CUST-PEERS]".
+func formatGNMIPath(elems []*gnmi.PathElem) string {
+	if len(elems) == 0 {
+		return ""
+	}
+	var b strings.Builder
+	for _, e := range elems {
+		name := stripModulePrefix(e.GetName())
+		if name == "" {
+			continue
+		}
+		b.WriteByte('/')
+		b.WriteString(name)
+		if len(e.GetKey()) > 0 {
+			keys := make([]string, 0, len(e.GetKey()))
+			for k := range e.GetKey() {
+				keys = append(keys, k)
+			}
+			sort.Strings(keys)
+			for _, k := range keys {
+				b.WriteByte('[')
+				b.WriteString(k)
+				b.WriteByte('=')
+				b.WriteString(e.GetKey()[k])
+				b.WriteByte(']')
+			}
+		}
+	}
+	return b.String()
 }
 
 // naturalLess compares two strings using natural numeric ordering so that

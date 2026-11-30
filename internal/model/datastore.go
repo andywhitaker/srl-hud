@@ -89,11 +89,13 @@ type PrefixEntry struct {
 // LeafRefCandidate represents a selectable target value for a YANG leafref field,
 // enriched with live state/config metadata for display in the HUD.
 type LeafRefCandidate struct {
-	Value       string
-	Summary     string
-	Detail      string
-	Tag         string // e.g. "bound: default", "free", "up", "down"
-	Highlighted bool
+	Value        string
+	Summary      string
+	Detail       string
+	Tag          string // e.g. "bound: default", "free", "up", "down"
+	Highlighted  bool
+	ConcretePath string   // exact gNMI path with concrete keys, e.g. "/network-instance[name=vrf-cust]/protocols/bgp/group[group-name=CUST-PEERS]"
+	PreviewLines []string // SR Linux-style indented config preview lines for the candidate object
 }
 
 // DataProvider abstracts live SR Linux config/state queries (e.g. gNMI Unix socket,
@@ -120,6 +122,15 @@ type DataProvider interface {
 
 	// QueryLeafRefTargets returns live candidate values for a normalized YANG leafref target path.
 	QueryLeafRefTargets(ctx context.Context, targetPath string) ([]LeafRefCandidate, error)
+
+	// QueryLeafRefTargetsScoped returns live candidate values for a normalized YANG leafref
+	// target path, binding concrete ancestor list keys from scopeKeys (e.g. {"network-instance": "vrf-cust"})
+	// instead of wildcards where applicable.
+	QueryLeafRefTargetsScoped(ctx context.Context, targetPath string, scopeKeys map[string]string) ([]LeafRefCandidate, error)
+
+	// GetObjectPreview fetches a concrete SR Linux object at concretePath and formats it as
+	// deterministic SR Linux-style indented config lines.
+	GetObjectPreview(ctx context.Context, concretePath string) ([]string, error)
 
 	// GetStateValue queries a single concrete path (e.g. "/interface[name=ethernet-1/1]/oper-state"
 	// or CLI concrete path) and returns its formatted value.

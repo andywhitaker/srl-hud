@@ -508,7 +508,8 @@ func (m *Model) buildPolicyPreviewRows(pol *model.RoutingPolicyInfo, w int) []hu
 	return rows
 }
 
-// buildGenericLeafRefRows renders filterable clickable candidates for any other YANG leafref.
+// buildGenericLeafRefRows renders filterable clickable candidates for any other YANG leafref,
+// plus a live Object Preview tree for the currently selected (or top matching) candidate.
 func (m *Model) buildGenericLeafRefRows(w int) []hudRenderedRow {
 	var rows []hudRenderedRow
 	add := func(text string, hit hudHit) {
@@ -517,6 +518,9 @@ func (m *Model) buildGenericLeafRefRows(w int) []hudRenderedRow {
 
 	add(m.styles.sectionTitle.Render("CANDIDATES (leafref)"), hudHit{})
 	add(m.styles.muted.Render(truncatePlain("Target: "+m.resolved.LeafRefTarget, w)), hudHit{})
+	if scopeSummary := formatScopeKey(m.resolved.ScopeKeys); scopeSummary != "" {
+		add(m.styles.keyLabel.Render("Scope: ")+m.styles.badgeBound.Render(truncatePlain(scopeSummary, max(6, w-7))), hudHit{})
+	}
 	if m.resolved.FilterToken != "" {
 		add(m.styles.keyLabel.Render("Filter: ")+m.styles.valueText.Render(truncatePlain(m.resolved.FilterToken, max(4, w-8))), hudHit{})
 	}
@@ -546,14 +550,14 @@ func (m *Model) buildGenericLeafRefRows(w int) []hudRenderedRow {
 
 	sel := clampIndex(m.selectedIdx, len(items))
 	for i, c := range items {
-		isSel := i == sel && m.focus == FocusHUD
+		isSel := i == sel
 		keyPrefix := "    "
 		if i < 9 {
 			keyPrefix = fmt.Sprintf("[%d] ", i+1)
 		}
 		tagStr := ""
 		if c.Tag != "" {
-			tagStr = "[" + truncatePlain(c.Tag, 12) + "]"
+			tagStr = "[" + truncatePlain(c.Tag, 14) + "]"
 		}
 		valW := max(8, w-4-len(tagStr)-1)
 		hit := hudHit{
@@ -561,19 +565,26 @@ func (m *Model) buildGenericLeafRefRows(w int) []hudRenderedRow {
 			value: c.Value,
 			index: i,
 		}
-		if isSel {
+		if isSel && m.focus == FocusHUD {
 			plain := keyPrefix + padPlainRight(c.Value, valW)
 			if tagStr != "" {
 				plain += " " + tagStr
 			}
 			add(m.styles.rowSelected.Render(padPlainRight(plain, w)), hit)
 		} else {
-			line := m.styles.quickKeyBadge.Render(keyPrefix) + m.styles.valueText.Render(padPlainRight(c.Value, valW))
+			valStyle := m.styles.valueText
+			if isSel {
+				valStyle = m.styles.pathText
+			}
+			line := m.styles.quickKeyBadge.Render(keyPrefix) + valStyle.Render(padPlainRight(c.Value, valW))
 			if tagStr != "" {
 				ts := m.styles.badgeNeutral
-				if strings.EqualFold(c.Tag, "free") || strings.EqualFold(c.Tag, "up") {
+				lowTag := strings.ToLower(c.Tag)
+				if lowTag == "free" || lowTag == "up" || lowTag == "enable" {
 					ts = m.styles.badgeFree
-				} else if strings.HasPrefix(strings.ToLower(c.Tag), "bound") {
+				} else if lowTag == "down" || lowTag == "disable" {
+					ts = m.styles.statusDown
+				} else if strings.HasPrefix(lowTag, "bound") || strings.HasPrefix(lowTag, "ni:") {
 					ts = m.styles.badgeBound
 				}
 				line += " " + ts.Render(tagStr)
@@ -585,7 +596,83 @@ func (m *Model) buildGenericLeafRefRows(w int) []hudRenderedRow {
 		}
 	}
 
+	// Render live Object Preview for the currently highlighted/selected (or top matching) candidate.
+	if sel >= 0 && sel < len(items) {
+		cand := items[sel]
+		if len(cand.PreviewLines) > 0 || cand.ConcretePath != "" {
+			add("", hudHit{})
+			add(m.styles.subtleRule.Render(strings.Repeat("─", w)), hudHit{})
+			add(m.styles.sectionTitle.Render("OBJECT PREVIEW: "+truncatePlain(cand.Value, max(6, w-16))), hudHit{})
+			if cand.ConcretePath != "" {
+				for _, wl := range wrapText(cand.ConcretePath, w) {
+					add(m.styles.muted.Render(wl), hudHit{})
+				}
+			}
+			rows = append(rows, m.buildObjectPreviewLinesRows(cand.PreviewLines, w)...)
+		}
+	}
+
 	return rows
+}
+
+// buildObjectPreviewLinesRows renders SR Linux-style indented object preview lines
+// with syntax-accented keys, container headers, and semantic scalar values.
+func (m *Model) buildObjectPreviewLinesRows(lines []string, w int) []hudRenderedRow {
+	if len(lines) == 0 {
+		return nil
+	}
+	rows := make([]hudRenderedRow, 0, len(lines))
+	for _, line := range lines {
+		rows = append(rows, hudRenderedRow{text: m.formatObjectPreviewLine(line, w)})
+	}
+	return rows
+}
+
+func (m *Model) formatObjectPreviewLine(line string, w int) string {
+	trimmed := strings.TrimSpace(line)
+	if trimmed == "" {
+		return ""
+	}
+	if strings.HasPrefix(trimmed, "... (+") {
+		return m.styles.muted.Render(truncatePlain(line, w))
+	}
+
+	indentLen := len(line) - len(strings.TrimLeft(line, " "))
+	if indentLen > w/2 {
+		indentLen = w / 2
+	}
+	indent := line[:indentLen]
+	rest := strings.TrimLeft(line, " ")
+	avail := max(4, w-indentLen)
+
+	sp := strings.IndexByte(rest, ' ')
+	if sp < 0 {
+		// Nested container header (e.g. "ipv4", "match", "action", "timers").
+		return indent + m.styles.pathText.Render(truncatePlain(rest, avail))
+	}
+
+	key := rest[:sp]
+	val := strings.TrimSpace(rest[sp+1:])
+	if val == "" {
+		return indent + m.styles.codeText.Render(truncatePlain(key, avail))
+	}
+
+	keyW := len(key)
+	if keyW+1 >= avail {
+		return indent + m.styles.codeText.Render(truncatePlain(rest, avail))
+	}
+	valAvail := max(2, avail-keyW-1)
+	valText := truncatePlain(val, valAvail)
+
+	valStyle := m.styles.valueText
+	switch strings.ToLower(val) {
+	case "enable", "accept", "up", "true":
+		valStyle = m.styles.statusUp
+	case "disable", "reject", "drop", "down", "false":
+		valStyle = m.styles.statusDown
+	}
+
+	return indent + m.styles.codeText.Render(key) + " " + valStyle.Render(valText)
 }
 
 // buildOverviewRows renders the Context Overview fallback: current YANG container description,
@@ -875,6 +962,29 @@ func (m *Model) buildXRayRows(w int) []hudRenderedRow {
 				add(m.styles.keyLabel.Render("IPv6: ")+m.styles.codeText.Render(strings.Join(sub.IPv6Addrs, ", ")), hudHit{})
 			}
 		}
+	} else if m.xrayObjectLoading {
+		add("", hudHit{})
+		add(m.styles.subtleRule.Render(strings.Repeat("─", w)), hudHit{})
+		add(m.styles.muted.Render("Loading referenced object preview..."), hudHit{})
+	} else if len(m.xrayObjectPreview) > 0 {
+		add("", hudHit{})
+		add(m.styles.subtleRule.Render(strings.Repeat("─", w)), hudHit{})
+		objTitle := "OBJECT PREVIEW"
+		if m.xrayTarget != nil && m.xrayTarget.ReferencedValue != "" {
+			objTitle = "OBJECT PREVIEW: " + truncatePlain(m.xrayTarget.ReferencedValue, max(6, w-16))
+		}
+		add(m.styles.sectionTitle.Render(objTitle), hudHit{})
+		if m.xrayObjectPath != "" {
+			for _, wl := range wrapText(m.xrayObjectPath, w) {
+				add(m.styles.muted.Render(wl), hudHit{})
+			}
+		}
+		rows = append(rows, m.buildObjectPreviewLinesRows(m.xrayObjectPreview, w)...)
+	} else if m.xrayObjectErr != nil && m.xrayObjectPath != "" && m.dataConnected() {
+		add("", hudHit{})
+		add(m.styles.subtleRule.Render(strings.Repeat("─", w)), hudHit{})
+		add(m.styles.sectionTitle.Render("OBJECT PREVIEW"), hudHit{})
+		add(m.styles.muted.Render(truncatePlain("n/a ("+m.xrayObjectErr.Error()+")", w)), hudHit{})
 	}
 
 	return rows

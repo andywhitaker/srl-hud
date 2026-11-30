@@ -61,6 +61,7 @@ type Model struct {
 	prefixSets        map[string]*model.PrefixSetInfo
 	prefixSetsLoading map[string]bool
 	genericTarget     string
+	genericCacheKey   string
 	genericItems      []model.LeafRefCandidate
 	genericFetchedAt  time.Time
 	genericLoading    bool
@@ -81,6 +82,10 @@ type Model struct {
 	xrayPolicy        *model.RoutingPolicyInfo
 	xrayPolicyLoading bool
 	xrayPrefixSet     *model.PrefixSetInfo
+	xrayObjectPath    string
+	xrayObjectPreview []string
+	xrayObjectLoading bool
+	xrayObjectErr     error
 	xrayFetchSeq      uint64
 
 	// Transient clipboard feedback.
@@ -299,8 +304,23 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		m.genericErr = nil
 		m.genericTarget = msg.targetPath
+		m.genericCacheKey = msg.cacheKey
 		m.genericItems = msg.items
 		m.genericFetchedAt = time.Now()
+		return m, nil
+
+	case objectPreviewLoadedMsg:
+		if msg.seq != m.xrayFetchSeq {
+			return m, nil
+		}
+		m.xrayObjectLoading = false
+		if msg.err != nil {
+			m.xrayObjectErr = msg.err
+			m.xrayObjectPreview = nil
+		} else {
+			m.xrayObjectErr = nil
+			m.xrayObjectPreview = msg.lines
+		}
 		return m, nil
 
 	case stateValueLoadedMsg:
@@ -674,6 +694,10 @@ func (m *Model) handleLeftPaneClick(col, row int) tea.Cmd {
 	m.xrayPolicy = nil
 	m.xrayPolicyLoading = false
 	m.xrayPrefixSet = nil
+	m.xrayObjectPath = ""
+	m.xrayObjectPreview = nil
+	m.xrayObjectLoading = false
+	m.xrayObjectErr = nil
 	m.xrayFetchSeq++
 	seq := m.xrayFetchSeq
 
@@ -687,33 +711,62 @@ func (m *Model) handleLeftPaneClick(col, row int) tea.Cmd {
 		m.xrayStateLoading = false
 	}
 
-	// Auto-fetch referenced object when clicking a leafref value (e.g. `import-policy [ IMPORT-SPINE ]`).
-	if m.dataConnected() && target.ReferencedValue != "" {
+	// Auto-fetch referenced object when clicking a leafref value
+	// (e.g. `import-policy [ IMPORT-SPINE ]`, `peer-group SPINES`, `tls-profile clab-profile`,
+	// `ipv4-filter PROTECT-EDGE`, `community-set COMM-CUST-GOLD`).
+	if m.dataConnected() {
 		lrTarget := ""
-		if m.xrayNode != nil && m.xrayNode.LeafRefTarget != "" {
-			lrTarget = model.NormalizePath(m.xrayNode.LeafRefTarget)
-		} else {
-			lrTarget, _ = inferHeuristicLeafRef(target.SchemaPath, parser.NormalizedPath{}, m.cliCtx)
+		lrRawPath := ""
+		refVal := target.ReferencedValue
+		clickKeys := target.KeyValues
+		if len(clickKeys) == 0 && len(target.PathSegments) > 0 {
+			clickKeys = parser.NormalizeSegmentsToSchema(target.PathSegments, m.cfg.Schema).KeyValues
 		}
 
-		switch {
-		case isPolicyLeafRef(lrTarget):
-			m.xrayPolicyLoading = true
-			cmds = append(cmds, fetchPolicyDetailCmd(m.cfg.Data, seq, target.ReferencedValue))
-
-		case isPrefixSetLeafRef(lrTarget):
-			if ps, ok := m.prefixSets[target.ReferencedValue]; ok {
-				m.xrayPrefixSet = ps
-			} else if !m.prefixSetsLoading[target.ReferencedValue] {
-				m.prefixSetsLoading[target.ReferencedValue] = true
-				cmds = append(cmds, fetchPrefixSetCmd(m.cfg.Data, target.ReferencedValue))
+		if m.xrayNode != nil && m.xrayNode.LeafRefTarget != "" {
+			lrTarget = model.NormalizePath(m.xrayNode.LeafRefTarget)
+			lrRawPath = m.xrayNode.LeafRefRawPath
+		} else if m.xrayNode != nil && m.xrayNode.IsList() && len(m.xrayNode.Keys) > 0 && m.cfg.Schema != nil {
+			keyPath := m.xrayNode.Path + "/" + m.xrayNode.Keys[0]
+			if keyNode, ok := m.cfg.Schema.Lookup(keyPath); ok && keyNode.LeafRefTarget != "" {
+				lrTarget = model.NormalizePath(keyNode.LeafRefTarget)
+				lrRawPath = keyNode.LeafRefRawPath
+				if refVal == "" && clickKeys != nil {
+					refVal = clickKeys[m.xrayNode.Name]
+				}
 			}
+		} else {
+			lrTarget, _ = inferHeuristicLeafRef(target.SchemaPath, parser.NormalizedPath{KeyValues: clickKeys}, m.cliCtx)
+		}
 
-		case isInterfaceLeafRef(lrTarget):
-			if len(m.interfaces) == 0 && !m.ifacesLoading {
-				m.ifacesLoading = true
-				m.fetchSeq++
-				cmds = append(cmds, fetchInterfacesCmd(m.cfg.Data, m.fetchSeq))
+		if refVal != "" && lrTarget != "" {
+			switch {
+			case isPolicyLeafRef(lrTarget):
+				m.xrayPolicyLoading = true
+				cmds = append(cmds, fetchPolicyDetailCmd(m.cfg.Data, seq, refVal))
+
+			case isPrefixSetLeafRef(lrTarget):
+				if ps, ok := m.prefixSets[refVal]; ok {
+					m.xrayPrefixSet = ps
+				} else if !m.prefixSetsLoading[refVal] {
+					m.prefixSetsLoading[refVal] = true
+					cmds = append(cmds, fetchPrefixSetCmd(m.cfg.Data, refVal))
+				}
+
+			case isInterfaceLeafRef(lrTarget):
+				if len(m.interfaces) == 0 && !m.ifacesLoading {
+					m.ifacesLoading = true
+					m.fetchSeq++
+					cmds = append(cmds, fetchInterfacesCmd(m.cfg.Data, m.fetchSeq))
+				}
+
+			default:
+				concreteObjPath := resolveLeafRefObjectPath(target.SchemaPath, lrTarget, lrRawPath, refVal, clickKeys, m.cfg.Schema)
+				if concreteObjPath != "" {
+					m.xrayObjectPath = concreteObjPath
+					m.xrayObjectLoading = true
+					cmds = append(cmds, fetchObjectPreviewCmd(m.cfg.Data, seq, concreteObjPath))
+				}
 			}
 		}
 	}
@@ -743,6 +796,10 @@ func (m *Model) inspectSchemaPath(schemaPath string) tea.Cmd {
 	m.xrayPolicy = nil
 	m.xrayPolicyLoading = false
 	m.xrayPrefixSet = nil
+	m.xrayObjectPath = ""
+	m.xrayObjectPreview = nil
+	m.xrayObjectLoading = false
+	m.xrayObjectErr = nil
 	return nil
 }
 
@@ -770,12 +827,16 @@ func (m *Model) EvaluateContextNow() tea.Cmd {
 	prevView := m.resolved.ViewKind
 	prevTarget := m.resolved.LeafRefTarget
 	prevSchemaPath := m.resolved.SchemaPath
+	prevScopeKey := formatScopeKey(m.resolved.ScopeKeys)
 
 	m.cliCtx = parser.ParsePromptAndLine(lines, cursorRow)
 	m.resolved = resolveActiveContext(m.cliCtx, m.cfg.Schema)
 
-	// Reset selection index when switching to a different contextual view or container.
-	if m.resolved.ViewKind != prevView || m.resolved.LeafRefTarget != prevTarget || m.resolved.SchemaPath != prevSchemaPath {
+	// Reset selection index when switching to a different contextual view, container, or scope.
+	if m.resolved.ViewKind != prevView ||
+		m.resolved.LeafRefTarget != prevTarget ||
+		m.resolved.SchemaPath != prevSchemaPath ||
+		formatScopeKey(m.resolved.ScopeKeys) != prevScopeKey {
 		m.selectedIdx = 0
 		m.contextScroll = 0
 	}
@@ -809,6 +870,10 @@ func (m *Model) forceRefreshCmd() tea.Cmd {
 			m.xrayPolicyLoading = true
 			cmds = append(cmds, fetchPolicyDetailCmd(m.cfg.Data, seq, m.xrayPolicy.Name))
 		}
+		if m.xrayObjectPath != "" {
+			m.xrayObjectLoading = true
+			cmds = append(cmds, fetchObjectPreviewCmd(m.cfg.Data, seq, m.xrayObjectPath))
+		}
 	}
 	return tea.Batch(cmds...)
 }
@@ -839,11 +904,22 @@ func (m *Model) fetchContextDataCmd(force bool) tea.Cmd {
 
 	case HUDViewGenericLeafRef:
 		target := m.resolved.LeafRefTarget
-		if target != "" && (force || (!m.genericLoading && (m.genericTarget != target || now.Sub(m.genericFetchedAt) > dataCacheTTL))) {
-			m.genericLoading = true
-			m.genericTarget = target
-			m.fetchSeq++
-			cmds = append(cmds, fetchGenericLeafRefCmd(m.cfg.Data, m.fetchSeq, target))
+		scopeKeys := m.resolved.ScopeKeys
+		cacheKey := makeGenericLeafRefCacheKey(target, scopeKeys)
+		if target != "" {
+			keyChanged := m.genericCacheKey != cacheKey
+			stale := now.Sub(m.genericFetchedAt) > dataCacheTTL
+			if force || keyChanged || (!m.genericLoading && stale) {
+				if keyChanged {
+					m.genericItems = nil
+					m.genericErr = nil
+				}
+				m.genericLoading = true
+				m.genericTarget = target
+				m.genericCacheKey = cacheKey
+				m.fetchSeq++
+				cmds = append(cmds, fetchGenericLeafRefCmd(m.cfg.Data, m.fetchSeq, target, scopeKeys, cacheKey))
+			}
 		}
 	}
 

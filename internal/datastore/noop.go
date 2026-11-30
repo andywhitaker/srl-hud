@@ -66,6 +66,14 @@ func (n *NoopProvider) QueryLeafRefTargets(_ context.Context, _ string) ([]model
 	return []model.LeafRefCandidate{}, nil
 }
 
+func (n *NoopProvider) QueryLeafRefTargetsScoped(_ context.Context, _ string, _ map[string]string) ([]model.LeafRefCandidate, error) {
+	return []model.LeafRefCandidate{}, nil
+}
+
+func (n *NoopProvider) GetObjectPreview(_ context.Context, _ string) ([]string, error) {
+	return nil, fmt.Errorf("datastore unavailable: %s", n.Reason())
+}
+
 func (n *NoopProvider) GetStateValue(_ context.Context, _ string) (string, error) {
 	return "", fmt.Errorf("datastore unavailable: %s", n.Reason())
 }

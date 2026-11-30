@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/charmbracelet/lipgloss"
+	"github.com/charmbracelet/x/ansi"
 	"github.com/mattn/go-runewidth"
 	"github.com/muesli/termenv"
 )
@@ -62,7 +63,15 @@ type themeStyles struct {
 }
 
 func newThemeStyles(profile termenv.Profile) themeStyles {
-	r := lipgloss.NewRenderer(io.Discard, termenv.WithProfile(profile))
+	var opts []termenv.OutputOption
+	if profile != termenv.Ascii {
+		// io.Discard is not a TTY; explicitly opt into TTY color emission so termenv
+		// honors the requested 256/TrueColor profile instead of downgrading to Ascii.
+		opts = append(opts, termenv.WithTTY(true))
+	}
+	opts = append(opts, termenv.WithProfile(profile))
+	r := lipgloss.NewRenderer(io.Discard, opts...)
+	r.SetColorProfile(profile)
 	s := func() lipgloss.Style { return r.NewStyle() }
 
 	// Clean, high-contrast dark HUD palette (Nokia/SR Linux cobalt + cyan + emerald + amber).
@@ -289,8 +298,8 @@ func fitStyledLine(styled string, width int) string {
 	if w < width {
 		return styled + reset + strings.Repeat(" ", width-w)
 	}
-	// Styled line exceeded width: clip cleanly with lipgloss.
-	clipped := lipgloss.NewStyle().MaxWidth(width).Render(styled)
+	// Styled line exceeded width: clip cleanly without touching global Lipgloss state.
+	clipped := ansi.Truncate(styled, width, "")
 	cw := lipgloss.Width(clipped)
 	if cw < width {
 		clipped += strings.Repeat(" ", width-cw)
