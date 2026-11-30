@@ -1,0 +1,8 @@
+name: srl-hud
+
+topology:
+  nodes:
+    leaf1:
+      kind: nokia_srlinux
+      image: ghcr.io/nokia/srlinux:26.7.2
+      startup-config: leaf1.cfg

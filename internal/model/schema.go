@@ -1,0 +1,163 @@
+package model
+
+import (
+	"strings"
+	"time"
+)
+
+// NodeKind classifies the YANG statement kind of a SchemaNode.
+type NodeKind string
+
+const (
+	NodeKindContainer NodeKind = "container"
+	NodeKindList      NodeKind = "list"
+	NodeKindLeaf      NodeKind = "leaf"
+	NodeKindLeafList  NodeKind = "leaf-list"
+	NodeKindChoice    NodeKind = "choice"
+	NodeKindCase      NodeKind = "case"
+)
+
+// SchemaNode represents a single compiled YANG schema node indexed by its
+// normalized path (without list key values, e.g. "/network-instance/interface/name").
+type SchemaNode struct {
+	// Path is the normalized YANG path without list key values or module prefixes,
+	// e.g. "/network-instance/interface/name".
+	Path string
+
+	// Name is the local YANG identifier, e.g. "name".
+	Name string
+
+	// Module is the defining YANG module name, e.g. "srl_nokia-network-instance".
+	Module string
+
+	// Kind is the YANG statement kind (container, list, leaf, leaf-list, choice, case).
+	Kind NodeKind
+
+	// Description is the YANG description text.
+	Description string
+
+	// DataType is the resolved or declared YANG type name (e.g. "string", "uint16",
+	// "enumeration", "leafref", "srl_nokia-comm:ip-prefix").
+	DataType string
+
+	// Enums lists allowed enum identifiers when DataType is an enumeration or union thereof.
+	Enums []string
+
+	// Range holds any numeric/length range constraint expression (e.g. "1..65535").
+	Range string
+
+	// Patterns lists regex pattern constraints declared on the type.
+	Patterns []string
+
+	// Default holds the YANG default value, if explicitly declared.
+	Default string
+
+	// Units holds the YANG units string (e.g. "seconds", "bytes", "octets").
+	Units string
+
+	// Config is true for configuration (read-write) nodes and false for state (read-only) nodes.
+	Config bool
+
+	// Mandatory is true when the YANG leaf/choice is declared mandatory true.
+	Mandatory bool
+
+	// Presence holds the presence description string for presence containers.
+	Presence string
+
+	// Must holds YANG must XPath constraint expressions.
+	Must []string
+
+	// When holds YANG when XPath conditional expressions.
+	When []string
+
+	// Keys lists key leaf names for list nodes (e.g. ["name"] or ["ip-prefix", "mask-length-range"]).
+	Keys []string
+
+	// LeafRefTarget is the normalized target YANG path for leafref nodes
+	// (e.g. "/interface/subinterface/name" or "/routing-policy/policy/name").
+	LeafRefTarget string
+
+	// LeafRefRawPath holds the original unnormalized XPath from the YANG leafref statement.
+	LeafRefRawPath string
+
+	// Children holds normalized YANG paths of direct child nodes.
+	Children []string
+}
+
+// IsList reports whether the node is a YANG list.
+func (n *SchemaNode) IsList() bool {
+	return n != nil && n.Kind == NodeKindList
+}
+
+// IsContainer reports whether the node is a YANG container.
+func (n *SchemaNode) IsContainer() bool {
+	return n != nil && n.Kind == NodeKindContainer
+}
+
+// IsLeaf reports whether the node is a YANG leaf or leaf-list.
+func (n *SchemaNode) IsLeaf() bool {
+	return n != nil && (n.Kind == NodeKindLeaf || n.Kind == NodeKindLeafList)
+}
+
+// IsLeafRef reports whether the node references another YANG path via leafref.
+func (n *SchemaNode) IsLeafRef() bool {
+	return n != nil && n.LeafRefTarget != ""
+}
+
+// IsState reports whether the node is operational state (config false).
+func (n *SchemaNode) IsState() bool {
+	return n != nil && !n.Config
+}
+
+// SchemaStats summarizes a loaded YANG SchemaIndex.
+type SchemaStats struct {
+	TotalNodes   int
+	Modules      int
+	Lists        int
+	Leaves       int
+	LeafRefs     int
+	SourceDirs   []string
+	LoadDuration time.Duration
+	Warnings     int
+}
+
+// SchemaIndex provides read-only lookup over compiled SR Linux YANG models.
+type SchemaIndex interface {
+	// Lookup retrieves the SchemaNode at the given normalized YANG path.
+	Lookup(path string) (*SchemaNode, bool)
+
+	// Children returns the direct child SchemaNodes under the given normalized YANG path.
+	Children(path string) []*SchemaNode
+
+	// ResolveLeafRef returns the target SchemaNode referenced by node.LeafRefTarget.
+	ResolveLeafRef(node *SchemaNode) (*SchemaNode, bool)
+
+	// Stats returns summary metadata about the indexed YANG schema.
+	Stats() SchemaStats
+}
+
+// NormalizePath canonicalizes a YANG schema path to have a single leading slash,
+// no duplicate slashes, and no trailing slash (except for root "/").
+func NormalizePath(p string) string {
+	p = strings.TrimSpace(p)
+	if p == "" || p == "/" {
+		return "/"
+	}
+	parts := strings.Split(p, "/")
+	clean := make([]string, 0, len(parts))
+	for _, part := range parts {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			continue
+		}
+		// Strip optional module prefix (e.g. "srl_nokia-interfaces:interface" -> "interface").
+		if idx := strings.LastIndex(part, ":"); idx >= 0 && idx < len(part)-1 {
+			part = part[idx+1:]
+		}
+		clean = append(clean, part)
+	}
+	if len(clean) == 0 {
+		return "/"
+	}
+	return "/" + strings.Join(clean, "/")
+}

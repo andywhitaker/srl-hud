@@ -1,0 +1,40 @@
+# Containerlab runtime & lab artifacts
+clab-*/
+lab/clab-*/
+.clab*.bak
+*.clab.yml.bak
+
+# Agent & tool metadata
+.agent/
+.gemini/
+
+# Build & packaging outputs
+bin/
+dist/
+*.deb
+*.rpm
+*.apk
+/srl-hud
+*.test
+*.out
+coverage.out
+coverage.html
+
+# Logs & scratch files
+logs/
+*.log
+scratch/
+tmp/
+*.tmp
+*.bak
+*~
+*.swp
+*.swo
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+.env
+.env.*
