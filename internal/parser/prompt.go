@@ -34,6 +34,9 @@ var (
 	//   bash-5.1# cmd
 	bashPromptAtRe      = regexp.MustCompile(`^\[?([A-Za-z0-9._-]+)@([A-Za-z0-9._-]+)(?::[^\s\]$#]*|\s+[^\]]*)\]?[\$#](?: (.*))?$`)
 	bashPromptGenericRe = regexp.MustCompile(`^(?:bash|sh)-[0-9.]+[\$#](?: (.*))?$`)
+
+	// Matches sr_cli prompt_toolkit ghost placeholder tokens like "<name>", "<ip-prefix>".
+	ghostPlaceholderRe = regexp.MustCompile(`^<[A-Za-z0-9._-]+>$`)
 )
 
 // srlHeaderInfo holds the parsed fields of a "--{ ... }--[ ... ]--" prompt header.
@@ -231,8 +234,9 @@ func ParsePromptAndLine(lines []string, cursorRow int) model.CLIContext {
 		return ctx
 	}
 
-	// 3. Detect if cursor is sitting directly on a "--{ ... }--[ ... ]--" header line.
-	if hdr, ok := parseSRLHeader(line); ok {
+	// 3. Detect if cursor is sitting directly on a "--{ ... }--[ ... ]--" header line
+	// (single-line or soft-wrapped across multiple terminal rows).
+	if hdr, _, ok := parseWrappedSRLHeaderAt(lines, targetRow); ok {
 		ctx.Mode = model.CLIModeCLI
 		ctx.PromptRow = targetRow
 		applyHeader(&ctx, hdr)
@@ -270,15 +274,83 @@ func applyHeader(ctx *model.CLIContext, hdr srlHeaderInfo) {
 	ctx.RawPromptLine = hdr.RawLine
 }
 
-// findHeaderDirectlyAbove scans up to 3 lines above cmdRow for a "--{ ... }--[ ... ]--" header,
-// stopping if another command prompt is encountered.
+// joinWrappedHeaderLines joins contiguous lines of a soft-wrapped "--{ ... }--[ ... ]--" header.
+func joinWrappedHeaderLines(parts []string) string {
+	var sb strings.Builder
+	for i, part := range parts {
+		if i == 0 {
+			sb.WriteString(strings.TrimLeft(part, " \t"))
+			continue
+		}
+		prev := sb.String()
+		trimmedNext := strings.TrimLeft(part, " \t")
+		if trimmedNext == "" {
+			continue
+		}
+		// Keep direct adjacency when the wrap split punctuation like "]--" or "--{",
+		// otherwise insert a space if not already separated by whitespace.
+		needsSpace := len(prev) > 0 &&
+			prev[len(prev)-1] != ' ' &&
+			prev[len(prev)-1] != '\t' &&
+			prev[len(prev)-1] != '-' &&
+			prev[len(prev)-1] != ']' &&
+			trimmedNext[0] != '-'
+		if needsSpace {
+			sb.WriteByte(' ')
+		}
+		sb.WriteString(trimmedNext)
+	}
+	return sb.String()
+}
+
+// parseWrappedSRLHeaderAt checks whether row endRow is a complete "--{ ... }--[ ... ]--"
+// header line or the final line of a soft-wrapped multi-line SR Linux header (up to 4 lines).
+func parseWrappedSRLHeaderAt(lines []string, endRow int) (hdr srlHeaderInfo, startRow int, ok bool) {
+	if endRow < 0 || endRow >= len(lines) {
+		return srlHeaderInfo{}, -1, false
+	}
+	last := StripANSI(lines[endRow])
+	if h, match := parseSRLHeader(last); match {
+		return h, endRow, true
+	}
+
+	trimmedLast := strings.TrimSpace(last)
+	if trimmedLast == "" {
+		return srlHeaderInfo{}, -1, false
+	}
+	// Only attempt upward multi-line join when endRow plausibly terminates a header (e.g. "]--", "--", "-").
+	if !strings.HasSuffix(trimmedLast, "-") && !strings.Contains(trimmedLast, "]--") {
+		return srlHeaderInfo{}, -1, false
+	}
+
+	const maxWrapLines = 4
+	parts := []string{last}
+	for r := endRow - 1; r >= 0 && len(parts) < maxWrapLines; r-- {
+		raw := StripANSI(lines[r])
+		if strings.TrimSpace(raw) == "" {
+			break
+		}
+		if _, _, _, _, isCmd := parseSRLCmdPrompt(raw); isCmd {
+			break
+		}
+		parts = append([]string{raw}, parts...)
+		joined := joinWrappedHeaderLines(parts)
+		if h, match := parseSRLHeader(joined); match {
+			return h, r, true
+		}
+	}
+	return srlHeaderInfo{}, -1, false
+}
+
+// findHeaderDirectlyAbove scans up to 3 lines above cmdRow for a "--{ ... }--[ ... ]--" header
+// (including soft-wrapped multi-line headers), stopping if another command prompt is encountered.
 func findHeaderDirectlyAbove(lines []string, cmdRow int) (srlHeaderInfo, bool) {
 	for r := cmdRow - 1; r >= 0 && r >= cmdRow-3; r-- {
 		raw := StripANSI(lines[r])
 		if strings.TrimSpace(raw) == "" {
 			continue
 		}
-		if hdr, ok := parseSRLHeader(raw); ok {
+		if hdr, _, ok := parseWrappedSRLHeaderAt(lines, r); ok {
 			return hdr, true
 		}
 		if _, _, _, _, ok := parseSRLCmdPrompt(raw); ok {
@@ -289,7 +361,7 @@ func findHeaderDirectlyAbove(lines []string, cmdRow int) (srlHeaderInfo, bool) {
 }
 
 // findEnclosingPrompt scans upward from startRow to locate the nearest SR Linux
-// prompt header and optional "A:[user@]host#" line.
+// prompt header (including soft-wrapped headers) and optional "A:[user@]host#" line.
 func findEnclosingPrompt(lines []string, startRow int) (hdr srlHeaderInfo, slot, user, host string, ok bool) {
 	if startRow >= len(lines) {
 		startRow = len(lines) - 1
@@ -309,7 +381,7 @@ func findEnclosingPrompt(lines []string, startRow int) (hdr srlHeaderInfo, slot,
 				continue
 			}
 		}
-		if hInfo, hOk := parseSRLHeader(raw); hOk {
+		if hInfo, _, hOk := parseWrappedSRLHeaderAt(lines, r); hOk {
 			return hInfo, slot, user, host, true
 		}
 	}
@@ -329,8 +401,17 @@ func populateBashCommand(ctx *model.CLIContext, rawCmd string) {
 func populateCommandContext(ctx *model.CLIContext, rawCmd string) {
 	ctx.RawCommandLine = rawCmd
 	toks, unclosed := Tokenize(rawCmd)
+
+	// Defensively strip trailing sr_cli prompt_toolkit ghost placeholders (e.g. "<name>")
+	// if they were not already trimmed at the cursor column by the terminal caller.
+	strippedPlaceholder := false
+	for len(toks) > 0 && !toks[len(toks)-1].Quoted && ghostPlaceholderRe.MatchString(toks[len(toks)-1].Text) {
+		toks = toks[:len(toks)-1]
+		strippedPlaceholder = true
+	}
+
 	ctx.Tokens = tokenTexts(toks)
-	ctx.TrailingSpace = len(toks) > 0 && !unclosed && hasTrailingSpace(rawCmd)
+	ctx.TrailingSpace = len(toks) > 0 && !unclosed && (strippedPlaceholder || hasTrailingSpace(rawCmd))
 	if len(ctx.Tokens) > 0 && !ctx.TrailingSpace {
 		ctx.CurrentToken = ctx.Tokens[len(ctx.Tokens)-1]
 	}

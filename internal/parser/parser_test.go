@@ -28,6 +28,7 @@ func newMockSchema() *mockSchema {
 	add(&model.SchemaNode{Path: "/interface/subinterface", Name: "subinterface", Kind: model.NodeKindList, Keys: []string{"index"}, Config: true})
 	add(&model.SchemaNode{Path: "/interface/subinterface/index", Name: "index", Kind: model.NodeKindLeaf, Config: true})
 	add(&model.SchemaNode{Path: "/interface/subinterface/name", Name: "name", Kind: model.NodeKindLeaf, Config: false})
+	add(&model.SchemaNode{Path: "/interface/subinterface/description", Name: "description", Kind: model.NodeKindLeaf, Config: true})
 	add(&model.SchemaNode{Path: "/interface/subinterface/ipv4", Name: "ipv4", Kind: model.NodeKindContainer, Config: true})
 	add(&model.SchemaNode{Path: "/interface/subinterface/ipv4/admin-state", Name: "admin-state", Kind: model.NodeKindLeaf, Config: true})
 	add(&model.SchemaNode{Path: "/interface/subinterface/ipv4/address", Name: "address", Kind: model.NodeKindList, Keys: []string{"ip-prefix"}, Config: true})
@@ -335,6 +336,65 @@ func TestParsePromptAndLine_Variants(t *testing.T) {
 			wantCurrentToken:  "Uplink to ",
 			wantTrailingSpace: false,
 		},
+		{
+			name: "v26.7.2 prompt_toolkit ghost placeholder stripped defensively",
+			lines: []string{
+				"--{ candidate shared default }--[ network-instance vrf-cust ]--",
+				"A:root@leaf1# interface <name>",
+			},
+			cursorRow:         1,
+			wantMode:          model.CLIModeCLI,
+			wantDatastore:     model.DatastoreCandidate,
+			wantCandidateMode: model.CandidateShared,
+			wantCandidateName: "default",
+			wantHost:          "leaf1",
+			wantUser:          "root",
+			wantPromptPath:    []string{"network-instance", "vrf-cust"},
+			wantActivePath:    []string{"network-instance", "vrf-cust", "interface"},
+			wantCurrentToken:  "",
+			wantTrailingSpace: true,
+		},
+		{
+			name: "soft-wrapped 2-line prompt header (wrap before ]--)",
+			lines: []string{
+				"--{ candidate shared default }--[ network-instance default protocols bgp group SPINES",
+				"]--",
+				"A:root@leaf1# import-policy [",
+			},
+			cursorRow:         2,
+			wantMode:          model.CLIModeCLI,
+			wantDatastore:     model.DatastoreCandidate,
+			wantCandidateMode: model.CandidateShared,
+			wantCandidateName: "default",
+			wantHost:          "leaf1",
+			wantUser:          "root",
+			wantPromptPath:    []string{"network-instance", "default", "protocols", "bgp", "group", "SPINES"},
+			wantActivePath:    []string{"network-instance", "default", "protocols", "bgp", "group", "SPINES", "import-policy"},
+			wantCurrentToken:  "[",
+			wantTrailingSpace: false,
+		},
+		{
+			name: "soft-wrapped 3-line dirty prompt header (wrap mid-path and before --)",
+			lines: []string{
+				"--{ * candidate shared default }--[ network-instance default protocols",
+				"bgp group SPINES ]",
+				"--",
+				"A:root@leaf1# export-policy ",
+			},
+			cursorRow:         3,
+			wantMode:          model.CLIModeCLI,
+			wantDatastore:     model.DatastoreCandidate,
+			wantCandidateMode: model.CandidateShared,
+			wantCandidateName: "default",
+			wantDirty:         true,
+			wantFlags:         "*",
+			wantHost:          "leaf1",
+			wantUser:          "root",
+			wantPromptPath:    []string{"network-instance", "default", "protocols", "bgp", "group", "SPINES"},
+			wantActivePath:    []string{"network-instance", "default", "protocols", "bgp", "group", "SPINES", "export-policy"},
+			wantCurrentToken:  "",
+			wantTrailingSpace: true,
+		},
 	}
 
 	for _, tc := range tests {
@@ -641,6 +701,130 @@ func TestResolveClickedLine_InfoBlock(t *testing.T) {
 		}
 		if got.ReconstructedPath != "/network-instance default type" {
 			t.Errorf("ReconstructedPath = %q", got.ReconstructedPath)
+		}
+	})
+
+	t.Run("v26.7.2 info <path> outputs interior body without echoing outer block", func(t *testing.T) {
+		lines := []string{
+			"--{ running }--[  ]--",
+			"A:root@leaf1# info interface ethernet-1/1",
+			`    description "Uplink to spine1"`,
+			"    admin-state enable",
+			"    subinterface 0 {",
+			`        description "P2P link to spine1"`,
+			"        ipv4 {",
+			"            admin-state enable",
+			"        }",
+			"    }",
+		}
+
+		// Click subinterface description (row 5)
+		col := strings.Index(lines[5], "description") + 2
+		got := ResolveClickedLine(lines, 5, col, model.CLIContext{}, schema)
+		if got.SchemaPath != "/interface/subinterface/description" {
+			t.Errorf("SchemaPath = %q, want /interface/subinterface/description", got.SchemaPath)
+		}
+		if got.ReconstructedPath != "/interface ethernet-1/1 subinterface 0 description" {
+			t.Errorf("ReconstructedPath = %q, want /interface ethernet-1/1 subinterface 0 description", got.ReconstructedPath)
+		}
+		if got.KeyValues["interface"] != "ethernet-1/1" || got.KeyValues["subinterface"] != "0" {
+			t.Errorf("KeyValues = %#v", got.KeyValues)
+		}
+		if got.ReferencedValue != "P2P link to spine1" {
+			t.Errorf("ReferencedValue = %q, want P2P link to spine1", got.ReferencedValue)
+		}
+
+		// Click top-level interface description (row 2)
+		col2 := strings.Index(lines[2], "description") + 2
+		got2 := ResolveClickedLine(lines, 2, col2, model.CLIContext{}, schema)
+		if got2.SchemaPath != "/interface/description" {
+			t.Errorf("SchemaPath = %q, want /interface/description", got2.SchemaPath)
+		}
+		if got2.ReconstructedPath != "/interface ethernet-1/1 description" {
+			t.Errorf("ReconstructedPath = %q, want /interface ethernet-1/1 description", got2.ReconstructedPath)
+		}
+	})
+
+	t.Run("v26.7.2 info deep bgp group path interior body leaf-list click", func(t *testing.T) {
+		lines := []string{
+			"--{ running }--[  ]--",
+			"A:root@leaf1# info network-instance default protocols bgp group SPINES",
+			"    peer-as 65000",
+			"    import-policy [",
+			"        IMPORT-SPINE",
+			"    ]",
+		}
+
+		// Click "import-policy [" line (row 3)
+		col := strings.Index(lines[3], "import-policy") + 2
+		got := ResolveClickedLine(lines, 3, col, model.CLIContext{}, schema)
+		if got.SchemaPath != "/network-instance/protocols/bgp/group/import-policy" {
+			t.Errorf("SchemaPath = %q, want /network-instance/protocols/bgp/group/import-policy", got.SchemaPath)
+		}
+		if got.ReconstructedPath != "/network-instance default protocols bgp group SPINES import-policy" {
+			t.Errorf("ReconstructedPath = %q", got.ReconstructedPath)
+		}
+		if got.ReferencedValue != "IMPORT-SPINE" {
+			t.Errorf("ReferencedValue = %q, want IMPORT-SPINE", got.ReferencedValue)
+		}
+		if got.KeyValues["network-instance"] != "default" || got.KeyValues["group"] != "SPINES" {
+			t.Errorf("KeyValues = %#v", got.KeyValues)
+		}
+	})
+
+	t.Run("info wildcard or list name echoing outer block does not duplicate path", func(t *testing.T) {
+		lines := []string{
+			"--{ running }--[  ]--",
+			"A:root@leaf1# info interface ethernet-1/*",
+			"    interface ethernet-1/1 {",
+			"        admin-state enable",
+			"    }",
+		}
+		col := strings.Index(lines[3], "admin-state") + 2
+		got := ResolveClickedLine(lines, 3, col, model.CLIContext{}, schema)
+		if got.SchemaPath != "/interface/admin-state" {
+			t.Errorf("SchemaPath = %q, want /interface/admin-state", got.SchemaPath)
+		}
+		if got.ReconstructedPath != "/interface ethernet-1/1 admin-state" {
+			t.Errorf("ReconstructedPath = %q, want /interface ethernet-1/1 admin-state", got.ReconstructedPath)
+		}
+
+		// Clicking the block header itself ("interface ethernet-1/1 {") under "info interface"
+		lines2 := []string{
+			"--{ running }--[  ]--",
+			"A:root@leaf1# info interface",
+			"    interface ethernet-1/1 {",
+			"        admin-state enable",
+			"    }",
+		}
+		col2 := strings.Index(lines2[2], "ethernet-1/1") + 2
+		got2 := ResolveClickedLine(lines2, 2, col2, model.CLIContext{}, schema)
+		if got2.SchemaPath != "/interface" {
+			t.Errorf("SchemaPath = %q, want /interface", got2.SchemaPath)
+		}
+		if got2.ReconstructedPath != "/interface ethernet-1/1" {
+			t.Errorf("ReconstructedPath = %q, want /interface ethernet-1/1", got2.ReconstructedPath)
+		}
+	})
+
+	t.Run("info block under wrapped multi-line prompt header", func(t *testing.T) {
+		lines := []string{
+			"--{ candidate shared default }--[ network-instance default protocols bgp group SPINES",
+			"]--",
+			"A:root@leaf1# info",
+			"    peer-as 65000",
+			"    import-policy [ IMPORT-SPINE ]",
+		}
+		col := strings.Index(lines[4], "IMPORT-SPINE") + 2
+		got := ResolveClickedLine(lines, 4, col, model.CLIContext{}, schema)
+		if got.SchemaPath != "/network-instance/protocols/bgp/group/import-policy" {
+			t.Errorf("SchemaPath = %q, want /network-instance/protocols/bgp/group/import-policy", got.SchemaPath)
+		}
+		if got.ReconstructedPath != "/network-instance default protocols bgp group SPINES import-policy" {
+			t.Errorf("ReconstructedPath = %q", got.ReconstructedPath)
+		}
+		if got.ReferencedValue != "IMPORT-SPINE" {
+			t.Errorf("ReferencedValue = %q, want IMPORT-SPINE", got.ReferencedValue)
 		}
 	})
 }

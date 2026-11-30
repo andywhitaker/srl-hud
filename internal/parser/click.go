@@ -38,8 +38,8 @@ func ResolveClickedLine(lines []string, clickedRow int, clickedCol int, ctx mode
 		return target
 	}
 
-	// 1. Prompt header line: "--{ ... }--[ / ... ]--"
-	if hdr, ok := parseSRLHeader(rawLine); ok {
+	// 1. Prompt header line: "--{ ... }--[ / ... ]--" (single-line or soft-wrapped).
+	if hdr, ok := parseWrappedSRLHeaderSpanning(lines, clickedRow); ok {
 		return resolvePromptHeaderClick(rawLine, clickedCol, target.ClickedWord, hdr, schema)
 	}
 
@@ -202,11 +202,11 @@ func resolveInfoBlockClick(
 	// we will discover the enclosing `leaf [` while walking upward!
 	for r := clickedRow - 1; r >= 0; r-- {
 		raw := StripANSI(lines[r])
-		// Stop at enclosing SR Linux command prompt or header.
+		// Stop at enclosing SR Linux command prompt or header (single-line or soft-wrapped).
 		if _, _, _, _, isCmd := parseSRLCmdPrompt(raw); isCmd {
 			break
 		}
-		if _, isHdr := parseSRLHeader(raw); isHdr {
+		if _, _, isHdr := parseWrappedSRLHeaderAt(lines, r); isHdr {
 			break
 		}
 
@@ -262,11 +262,17 @@ func resolveInfoBlockClick(
 	}
 
 	// Determine the base prompt path anchor.
+	// For `info <path>` commands (e.g. `info interface ethernet-1/1` or
+	// `info network-instance default protocols bgp group SPINES`), SR Linux v26.7.2
+	// prints only the interior body without echoing the outer `<path>` blocks,
+	// so resolve the full info target path via resolveActivePath.
 	var anchorPath []string
 	if foundEnc {
-		// If the enclosing info command explicitly specified a root path ("info / ..."),
-		// anchor at root "/" instead of encHeader.PromptPath.
-		if !commandHasRootArg(encCmd) {
+		toks, _ := Tokenize(encCmd)
+		cmd, resolved := resolveActivePath(encHeader.PromptPath, toks)
+		if cmd == "info" {
+			anchorPath = resolved
+		} else if !commandHasRootArg(encCmd) {
 			anchorPath = encHeader.PromptPath
 		}
 	} else {
@@ -292,10 +298,22 @@ func resolveInfoBlockClick(
 		flatAncestors = append(flatAncestors, blk...)
 	}
 
-	// Avoid duplicating anchorPath if the output already starts with it (e.g. `info with-context`).
-	if len(anchorPath) > 0 && len(flatAncestors) > 0 && startsWithTokens(flatAncestors, anchorPath) {
-		anchorPath = nil
+	// Collect block header tokens visible in the output (including the clicked line itself
+	// if it opens a block) so we deduplicate any overlap between `anchorPath` and echoed
+	// outer blocks (such as `info with-context`, `info interface`, `info interface ethernet-1/*`,
+	// or `info protocols bgp` when SR Linux echoes the enclosing blocks).
+	overlapProbe := flatAncestors
+	if !insideBracketList && !lineIsClosingBrace && !lineIsClosingBracket {
+		if openB, _ := countUnquotedDelims(cleanLine, '{', '}'); openB > 0 {
+			braceIdx := strings.IndexByte(cleanLine, '{')
+			if headerPart := strings.TrimSpace(cleanLine[:braceIdx]); headerPart != "" {
+				if lineToks, _ := Tokenize(headerPart); len(lineToks) > 0 {
+					overlapProbe = append(append([]Token{}, flatAncestors...), lineToks...)
+				}
+			}
+		}
 	}
+	anchorPath = trimAnchorOverlap(anchorPath, overlapProbe)
 
 	// Build ancestor tokens slice.
 	var ancestorToks []Token
@@ -503,7 +521,7 @@ func joinSchemaPath(base, leaf string) string {
 }
 
 // findEnclosingCommand scans upward from startRow for the nearest "A:[user@]host# <cmd>" line
-// and its accompanying "--{ ... }--[ ... ]--" header.
+// and its accompanying "--{ ... }--[ ... ]--" header (including soft-wrapped headers).
 func findEnclosingCommand(lines []string, startRow int) (cmd string, hdr srlHeaderInfo, ok bool) {
 	for r := startRow; r >= 0; r-- {
 		raw := StripANSI(lines[r])
@@ -511,11 +529,86 @@ func findEnclosingCommand(lines []string, startRow int) (cmd string, hdr srlHead
 			h, _ := findHeaderDirectlyAbove(lines, r)
 			return rawCmd, h, true
 		}
-		if h, match := parseSRLHeader(raw); match {
+		if h, _, match := parseWrappedSRLHeaderAt(lines, r); match {
 			return "", h, true
 		}
 	}
 	return "", srlHeaderInfo{}, false
+}
+
+// parseWrappedSRLHeaderSpanning checks whether clickedRow belongs to a single-line or
+// soft-wrapped multi-line "--{ ... }--[ ... ]--" header.
+func parseWrappedSRLHeaderSpanning(lines []string, clickedRow int) (srlHeaderInfo, bool) {
+	if hdr, _, ok := parseWrappedSRLHeaderAt(lines, clickedRow); ok {
+		return hdr, true
+	}
+	// Check if clickedRow is an earlier line of a header ending within the next 3 rows.
+	for endRow := clickedRow + 1; endRow < len(lines) && endRow <= clickedRow+3; endRow++ {
+		if hdr, startRow, ok := parseWrappedSRLHeaderAt(lines, endRow); ok && startRow <= clickedRow {
+			return hdr, true
+		}
+	}
+	return srlHeaderInfo{}, false
+}
+
+// trimAnchorOverlap trims any trailing suffix of anchorPath that overlaps with the leading
+// prefix of output block tokens (supporting wildcard matches such as "ethernet-1/*").
+func trimAnchorOverlap(anchorPath []string, blockToks []Token) []string {
+	if len(anchorPath) == 0 || len(blockToks) == 0 {
+		return anchorPath
+	}
+	maxOverlap := len(anchorPath)
+	if len(blockToks) < maxOverlap {
+		maxOverlap = len(blockToks)
+	}
+	for k := maxOverlap; k >= 1; k-- {
+		anchorSuffix := anchorPath[len(anchorPath)-k:]
+		matched := true
+		for i := 0; i < k; i++ {
+			if !anchorTokenMatches(anchorSuffix[i], blockToks[i].Text) {
+				matched = false
+				break
+			}
+		}
+		if matched {
+			return anchorPath[:len(anchorPath)-k]
+		}
+	}
+	return anchorPath
+}
+
+// anchorTokenMatches compares an anchor path segment (which may include CLI wildcards
+// like "*" or "ethernet-1/*") against a concrete output block token.
+func anchorTokenMatches(pattern, value string) bool {
+	if pattern == value {
+		return true
+	}
+	if !strings.ContainsAny(pattern, "*?") {
+		return false
+	}
+	// Simple glob matching supporting '*' and '?'.
+	pi, vi := 0, 0
+	starIdx, matchIdx := -1, 0
+	for vi < len(value) {
+		if pi < len(pattern) && (pattern[pi] == '?' || pattern[pi] == value[vi]) {
+			pi++
+			vi++
+		} else if pi < len(pattern) && pattern[pi] == '*' {
+			starIdx = pi
+			matchIdx = vi
+			pi++
+		} else if starIdx != -1 {
+			pi = starIdx + 1
+			matchIdx++
+			vi = matchIdx
+		} else {
+			return false
+		}
+	}
+	for pi < len(pattern) && pattern[pi] == '*' {
+		pi++
+	}
+	return pi == len(pattern)
 }
 
 func commandHasRootArg(rawCmd string) bool {
@@ -538,18 +631,6 @@ func isTopLevelRoot(seg string, schema model.SchemaIndex) bool {
 		}
 	}
 	return knownRootNodes[seg]
-}
-
-func startsWithTokens(toks []Token, prefix []string) bool {
-	if len(toks) < len(prefix) {
-		return false
-	}
-	for i, p := range prefix {
-		if toks[i].Text != p {
-			return false
-		}
-	}
-	return true
 }
 
 // collectMultiLineBracketValues scans downward from the line containing "[" until the

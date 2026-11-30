@@ -1,0 +1,23 @@
+name: srl-hud
+arch: amd64
+platform: linux
+version: ${VERSION:-0.1.0}
+section: net
+priority: optional
+maintainer: Andy Whitaker <32944047+andywhitaker@users.noreply.github.com>
+description: |
+  On-box contextual HUD and YANG X-Ray TUI wrapper for Nokia SR Linux sr_cli.
+  Wraps sr_cli in a native PTY with click-to-inspect YANG schema X-Ray,
+  live gNMI leafref previews (interface bindings, routing policies, prefix-sets),
+  and a collapsible right-hand contextual HUD panel.
+homepage: https://github.com/andywhitaker/srl-hud
+license: MIT
+
+contents:
+  - src: ./bin/srl-hud
+    dst: /usr/local/bin/srl-hud
+    file_info:
+      mode: 0755
+
+scripts:
+  postinstall: ./packaging/postinstall.sh

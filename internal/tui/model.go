@@ -1,0 +1,1081 @@
+package tui
+
+import (
+	"fmt"
+	"os"
+	"sort"
+	"strings"
+	"sync/atomic"
+	"time"
+
+	"github.com/charmbracelet/colorprofile"
+	tea "github.com/charmbracelet/bubbletea"
+	"github.com/charmbracelet/x/vt"
+	"github.com/muesli/termenv"
+
+	"srl-hud/internal/model"
+	"srl-hud/internal/parser"
+)
+
+// Model implements tea.Model for the srl-hud split-pane sr_cli wrapper and contextual HUD.
+type Model struct {
+	cfg Config
+
+	// Terminal & color profiles.
+	termProfile  termenv.Profile
+	colorProfile colorprofile.Profile
+	styles       themeStyles
+
+	// Layout & focus state.
+	width        int
+	height       int
+	hudOpen      bool
+	focus        FocusPane
+	activeTab    HUDTab
+	mouseEnabled bool
+	layout       Layout
+
+	// VT100 emulator & PTY hooks.
+	emu              *vt.SafeEmulator
+	leftScrollOffset int
+	pty              *ptySession
+	writeInput       func([]byte) error
+	resizePTY        func(cols, rows int) error
+	writeClipboard   func(osc52Seq string) error
+
+	// Live Context Engine state.
+	cliCtx      model.CLIContext
+	resolved    resolvedContext
+	debounceSeq uint64
+	fetchSeq    uint64
+
+	// Cached live datastore data.
+	interfaces        []model.InterfaceInfo
+	ifacesFetchedAt   time.Time
+	ifacesLoading     bool
+	ifacesErr         error
+	policies          []model.RoutingPolicyInfo
+	policiesFetchedAt time.Time
+	policiesLoading   bool
+	policiesErr       error
+	prefixSets        map[string]*model.PrefixSetInfo
+	prefixSetsLoading map[string]bool
+	genericTarget     string
+	genericItems      []model.LeafRefCandidate
+	genericFetchedAt  time.Time
+	genericLoading    bool
+	genericErr        error
+
+	// HUD navigation & scroll state.
+	selectedIdx   int
+	contextScroll int
+	xrayScroll    int
+	hudHits       []hudHit
+
+	// YANG X-Ray state.
+	xrayTarget        *model.ClickedTarget
+	xrayNode          *model.SchemaNode
+	xrayStateValue    string
+	xrayStateLoading  bool
+	xrayStateErr      error
+	xrayPolicy        *model.RoutingPolicyInfo
+	xrayPolicyLoading bool
+	xrayPrefixSet     *model.PrefixSetInfo
+	xrayFetchSeq      uint64
+
+	// Transient clipboard feedback.
+	clipboardMsg string
+	clipboardSeq uint64
+
+	// Child exit tracking.
+	exited   bool
+	exitCode int
+	exitErr  error
+}
+
+// NewModel constructs a testable Bubble Tea Model without requiring a live TTY or PTY.
+func NewModel(cfg Config) (*Model, error) {
+	if len(cfg.Command) == 0 {
+		cfg.Command = []string{DefaultCommand}
+	}
+
+	termProf, colProf := resolveColorProfiles(cfg.ColorMode)
+	initW, initH := 120, 36
+	lay := computeLayout(initW, initH, cfg.InitialHUDOpen)
+
+	emu := vt.NewSafeEmulator(lay.LeftW, lay.BodyH)
+	emu.SetScrollbackSize(maxScrollbackLines)
+
+	m := &Model{
+		cfg:               cfg,
+		termProfile:       termProf,
+		colorProfile:      colProf,
+		styles:            newThemeStyles(termProf),
+		width:             initW,
+		height:            initH,
+		hudOpen:           cfg.InitialHUDOpen,
+		focus:             FocusCLI,
+		activeTab:         HUDTabContext,
+		mouseEnabled:      true,
+		layout:            lay,
+		emu:               emu,
+		prefixSets:        make(map[string]*model.PrefixSetInfo),
+		prefixSetsLoading: make(map[string]bool),
+		writeClipboard: func(seq string) error {
+			_, err := os.Stdout.WriteString(seq)
+			return err
+		},
+	}
+
+	return m, nil
+}
+
+// Run launches the interactive srl-hud TUI wrapping cfg.Command (default /usr/local/bin/sr_cli)
+// in a real PTY and blocks until the wrapped CLI exits.
+func Run(cfg Config) error {
+	m, err := NewModel(cfg)
+	if err != nil {
+		return err
+	}
+
+	// Best-effort initial terminal size so child PTY starts at accurate dimensions.
+	initW, initH := m.width, m.height
+	if cols, rows, ok := queryTermSize(); ok && cols > 0 && rows > 0 {
+		initW, initH = cols, rows
+		m.width = initW
+		m.height = initH
+		m.layout = computeLayout(initW, initH, m.hudOpen)
+		m.emu.Resize(m.layout.LeftW, m.layout.BodyH)
+	}
+
+	var p *tea.Program
+	var outputPending atomic.Bool
+
+	onOutput := func() {
+		if p != nil && outputPending.CompareAndSwap(false, true) {
+			p.Send(ptyOutputMsg{})
+		}
+	}
+	onExit := func(code int, werr error) {
+		if p != nil {
+			p.Send(ptyExitMsg{code: code, err: werr})
+		}
+	}
+
+	sess, err := startPTY(m.cfg.Command, m.layout.LeftW, m.layout.BodyH, m.emu, onOutput, onExit)
+	if err != nil {
+		return fmt.Errorf("failed to start %s: %w", m.cfg.Command[0], err)
+	}
+	defer func() {
+		_ = sess.Close()
+	}()
+
+	m.pty = sess
+	m.writeInput = sess.Write
+	m.resizePTY = sess.Resize
+
+	// Wrap output coalescing flag reset cleanly inside Update via a small wrapper hook.
+	p = tea.NewProgram(
+		&programModel{Model: m, outputPending: &outputPending},
+		tea.WithAltScreen(),
+		tea.WithMouseCellMotion(),
+	)
+
+	if _, err := p.Run(); err != nil {
+		return err
+	}
+
+	if m.exited && m.exitCode != 0 {
+		return &ExitError{Code: m.exitCode, Err: m.exitErr}
+	}
+	return nil
+}
+
+type programModel struct {
+	*Model
+	outputPending *atomic.Bool
+}
+
+func (pm *programModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
+	if _, ok := msg.(ptyOutputMsg); ok && pm.outputPending != nil {
+		pm.outputPending.Store(false)
+	}
+	next, cmd := pm.Model.Update(msg)
+	if nm, ok := next.(*Model); ok {
+		pm.Model = nm
+	}
+	return pm, cmd
+}
+
+// Init implements tea.Model.
+func (m *Model) Init() tea.Cmd {
+	m.debounceSeq++
+	return scheduleContextDebounceCmd(m.debounceSeq)
+}
+
+// Update implements tea.Model.
+func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
+	switch msg := msg.(type) {
+	case tea.WindowSizeMsg:
+		m.width = msg.Width
+		m.height = msg.Height
+		m.applyLayoutResize()
+		return m, nil
+
+	case ptyOutputMsg:
+		m.debounceSeq++
+		return m, scheduleContextDebounceCmd(m.debounceSeq)
+
+	case ptyExitMsg:
+		m.exited = true
+		m.exitCode = msg.code
+		m.exitErr = msg.err
+		return m, tea.Quit
+
+	case contextDebounceMsg:
+		if msg.seq != m.debounceSeq {
+			return m, nil
+		}
+		return m, m.EvaluateContextNow()
+
+	case tea.KeyMsg:
+		return m.handleKeyMsg(msg)
+
+	case tea.MouseMsg:
+		return m.handleMouseMsg(msg)
+
+	case interfacesLoadedMsg:
+		m.ifacesLoading = false
+		if msg.err != nil {
+			m.ifacesErr = msg.err
+			return m, nil
+		}
+		m.ifacesErr = nil
+		m.interfaces = msg.items
+		m.ifacesFetchedAt = time.Now()
+		return m, nil
+
+	case policiesLoadedMsg:
+		m.policiesLoading = false
+		if msg.err != nil {
+			m.policiesErr = msg.err
+			return m, nil
+		}
+		m.policiesErr = nil
+		m.policies = msg.items
+		m.policiesFetchedAt = time.Now()
+		return m, m.fetchPrefixSetsForSelectedPolicy()
+
+	case policyDetailLoadedMsg:
+		if msg.seq != m.xrayFetchSeq {
+			return m, nil
+		}
+		m.xrayPolicyLoading = false
+		if msg.err == nil && msg.policy != nil {
+			m.xrayPolicy = msg.policy
+			return m, m.fetchPrefixSetsForPolicy(msg.policy)
+		}
+		return m, nil
+
+	case prefixSetLoadedMsg:
+		delete(m.prefixSetsLoading, msg.name)
+		if msg.err == nil && msg.info != nil {
+			m.prefixSets[msg.name] = msg.info
+			if m.xrayTarget != nil && m.xrayTarget.ReferencedValue == msg.name &&
+				m.xrayNode != nil && isPrefixSetLeafRef(m.xrayNode.LeafRefTarget) {
+				m.xrayPrefixSet = msg.info
+			}
+		}
+		return m, nil
+
+	case genericLeafRefLoadedMsg:
+		if msg.seq != m.fetchSeq {
+			return m, nil
+		}
+		m.genericLoading = false
+		if msg.err != nil {
+			m.genericErr = msg.err
+			return m, nil
+		}
+		m.genericErr = nil
+		m.genericTarget = msg.targetPath
+		m.genericItems = msg.items
+		m.genericFetchedAt = time.Now()
+		return m, nil
+
+	case stateValueLoadedMsg:
+		if msg.seq != m.xrayFetchSeq {
+			return m, nil
+		}
+		m.xrayStateLoading = false
+		if msg.err != nil {
+			m.xrayStateErr = msg.err
+			m.xrayStateValue = ""
+		} else {
+			m.xrayStateErr = nil
+			m.xrayStateValue = msg.value
+		}
+		return m, nil
+
+	case clipboardStatusMsg:
+		if msg.err == nil {
+			m.clipboardMsg = msg.text
+			m.clipboardSeq++
+			return m, scheduleClipboardClearCmd(m.clipboardSeq)
+		}
+		return m, nil
+
+	case clipboardClearMsg:
+		if msg.seq == m.clipboardSeq {
+			m.clipboardMsg = ""
+		}
+		return m, nil
+	}
+
+	return m, nil
+}
+
+// View implements tea.Model.
+func (m *Model) View() string {
+	lay := m.layout
+	if lay.TotalW <= 0 || lay.TotalH <= 0 {
+		lay = computeLayout(m.width, m.height, m.hudOpen)
+		m.layout = lay
+	}
+
+	showCursor := m.focus == FocusCLI || !lay.ShowHUD
+	leftLines := renderVTLines(m.emu, lay.LeftW, lay.BodyH, showCursor, m.leftScrollOffset, m.colorProfile)
+
+	var outLines []string
+	if lay.ShowHUD {
+		rightLines := m.renderHUD(lay.RightW, lay.BodyH)
+		divStyle := m.styles.dividerIdle
+		if m.focus == FocusHUD {
+			divStyle = m.styles.dividerFocused
+		}
+		divChar := divStyle.Render("│")
+
+		outLines = make([]string, 0, lay.TotalH)
+		for y := 0; y < lay.BodyH; y++ {
+			outLines = append(outLines, leftLines[y]+divChar+rightLines[y])
+		}
+	} else {
+		outLines = make([]string, 0, lay.TotalH)
+		outLines = append(outLines, leftLines...)
+	}
+
+	if lay.FooterH > 0 {
+		outLines = append(outLines, m.renderFooter(lay.TotalW))
+	}
+
+	return strings.Join(outLines, "\n")
+}
+
+// handleKeyMsg intercepts srl-hud global hotkeys, routes HUD keys when focused,
+// and forwards everything else cleanly to the child PTY.
+func (m *Model) handleKeyMsg(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	// 1. Always-intercepted global hotkeys (non-conflicting with sr_cli).
+	switch msg.Type {
+	case tea.KeyF2, tea.KeyCtrlBackslash:
+		m.toggleHUD()
+		return m, m.EvaluateContextNow()
+
+	case tea.KeyCtrlCloseBracket:
+		if !m.hudOpen {
+			m.hudOpen = true
+			m.applyLayoutResize()
+			m.focus = FocusHUD
+			return m, m.EvaluateContextNow()
+		}
+		if m.focus == FocusCLI {
+			m.focus = FocusHUD
+		} else {
+			m.focus = FocusCLI
+		}
+		return m, nil
+
+	case tea.KeyF3:
+		m.mouseEnabled = !m.mouseEnabled
+		if m.mouseEnabled {
+			return m, tea.EnableMouseCellMotion
+		}
+		return m, tea.DisableMouse
+
+	case tea.KeyF5:
+		return m, m.forceRefreshCmd()
+	}
+
+	// Alt+1 .. Alt+9 quick insert candidates directly into PTY stdin even while CLI is focused!
+	if msg.Alt && msg.Type == tea.KeyRunes && len(msg.Runes) == 1 {
+		r := msg.Runes[0]
+		if r >= '1' && r <= '9' && m.hudOpen && m.activeTab == HUDTabContext && m.resolved.ViewKind != HUDViewOverview {
+			idx := int(r - '1')
+			if val, ok := m.candidateValueAt(idx); ok {
+				m.injectIntoPTY(val + " ")
+			}
+			// Always consume Alt+1..9 while a leafref candidate view is active so ESC+<digit>
+			// (readline numeric prefix arg) is never leaked into sr_cli.
+			return m, nil
+		}
+	}
+
+	// 2. Right HUD focused navigation.
+	if m.focus == FocusHUD && m.hudOpen && m.layout.ShowHUD {
+		return m.handleHUDKeyMsg(msg)
+	}
+
+	// 3. Left CLI focused -> snap scrollback to bottom and forward keystroke to PTY stdin.
+	m.leftScrollOffset = 0
+	if raw := encodeKeyMsg(msg); len(raw) > 0 {
+		m.injectIntoPTY(string(raw))
+	}
+	return m, nil
+}
+
+func (m *Model) handleHUDKeyMsg(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	switch msg.Type {
+	case tea.KeyEsc:
+		m.focus = FocusCLI
+		return m, nil
+
+	case tea.KeyUp:
+		return m, m.moveHUDSelection(-1)
+
+	case tea.KeyDown:
+		return m, m.moveHUDSelection(1)
+
+	case tea.KeyPgUp:
+		m.scrollHUD(-8)
+		return m, nil
+
+	case tea.KeyPgDown:
+		m.scrollHUD(8)
+		return m, nil
+
+	case tea.KeyEnter:
+		return m.activateSelectedHUDItem()
+
+	case tea.KeyRunes:
+		if len(msg.Runes) == 1 {
+			switch msg.Runes[0] {
+			case '1':
+				m.activeTab = HUDTabContext
+				return m, nil
+			case '2':
+				m.activeTab = HUDTabXRay
+				return m, nil
+			case 'k':
+				return m, m.moveHUDSelection(-1)
+			case 'j':
+				return m, m.moveHUDSelection(1)
+			case 'r':
+				return m, m.forceRefreshCmd()
+			case 'c':
+				return m, m.copyCurrentGNMIPathCmd()
+			}
+		}
+	}
+	return m, nil
+}
+
+func (m *Model) moveHUDSelection(delta int) tea.Cmd {
+	if m.activeTab == HUDTabXRay {
+		m.scrollHUD(delta)
+		return nil
+	}
+	count := m.currentListCount()
+	if count == 0 {
+		m.scrollHUD(delta)
+		return nil
+	}
+	m.selectedIdx = clampIndex(m.selectedIdx+delta, count)
+	if m.resolved.ViewKind == HUDViewPolicyLeafRef {
+		return m.fetchPrefixSetsForSelectedPolicy()
+	}
+	return nil
+}
+
+func (m *Model) scrollHUD(delta int) {
+	cur := m.currentScrollOffset() + delta
+	if cur < 0 {
+		cur = 0
+	}
+	m.setCurrentScrollOffset(cur)
+}
+
+func (m *Model) activateSelectedHUDItem() (tea.Model, tea.Cmd) {
+	if m.activeTab == HUDTabXRay {
+		if m.xrayNode != nil && m.xrayNode.LeafRefTarget != "" {
+			return m, m.inspectSchemaPath(model.NormalizePath(m.xrayNode.LeafRefTarget))
+		}
+		return m, nil
+	}
+
+	switch m.resolved.ViewKind {
+	case HUDViewInterfaceLeafRef, HUDViewPolicyLeafRef, HUDViewGenericLeafRef:
+		if val, ok := m.candidateValueAt(m.selectedIdx); ok {
+			m.injectIntoPTY(val + " ")
+			m.focus = FocusCLI
+		}
+		return m, nil
+
+	case HUDViewOverview:
+		children := m.visibleOverviewChildren()
+		if len(children) > 0 {
+			idx := clampIndex(m.selectedIdx, len(children))
+			return m, m.inspectSchemaPath(children[idx].Path)
+		}
+	}
+	return m, nil
+}
+
+// handleMouseMsg processes left-pane Click-to-Inspect YANG X-Ray, right-pane HUD clicks,
+// and scroll wheel events on both panes.
+func (m *Model) handleMouseMsg(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
+	lay := m.layout
+
+	// Wheel scrolling.
+	if msg.Button == tea.MouseButtonWheelUp || msg.Button == tea.MouseButtonWheelDown {
+		delta := -3
+		if msg.Button == tea.MouseButtonWheelDown {
+			delta = 3
+		}
+		if lay.ShowHUD && msg.X > lay.LeftW && msg.Y < lay.BodyH {
+			m.scrollHUD(delta)
+			return m, nil
+		}
+		if msg.X < lay.LeftW && msg.Y < lay.BodyH {
+			// WheelUp increases scrollback offset (up into history); WheelDown decreases toward live screen.
+			sbLen := 0
+			if m.emu != nil {
+				sbLen = m.emu.ScrollbackLen()
+			}
+			m.leftScrollOffset -= delta
+			if m.leftScrollOffset < 0 {
+				m.leftScrollOffset = 0
+			}
+			if m.leftScrollOffset > sbLen {
+				m.leftScrollOffset = sbLen
+			}
+			return m, nil
+		}
+		return m, nil
+	}
+
+	// Only act on left mouse press.
+	if msg.Action != tea.MouseActionPress || msg.Button != tea.MouseButtonLeft {
+		return m, nil
+	}
+
+	// Footer clicks: toggle HUD if clicking near right hints.
+	if lay.FooterH > 0 && msg.Y == lay.BodyH {
+		if msg.X >= lay.TotalW-28 {
+			m.toggleHUD()
+			return m, m.EvaluateContextNow()
+		}
+		return m, nil
+	}
+
+	// Right HUD clicks.
+	if lay.ShowHUD && msg.X > lay.LeftW && msg.Y >= 0 && msg.Y < lay.BodyH {
+		relX := msg.X - (lay.LeftW + lay.DividerW)
+		if msg.Y == 0 {
+			// Tab bar clicks: [1:Context] [2:X-Ray] ... [×]
+			if relX >= lay.RightW-4 {
+				m.toggleHUD()
+				return m, nil
+			}
+			if relX < 11 {
+				m.activeTab = HUDTabContext
+				return m, nil
+			}
+			if relX < 21 {
+				m.activeTab = HUDTabXRay
+				return m, nil
+			}
+			m.focus = FocusHUD
+			return m, nil
+		}
+
+		// Ensure HUD hit map is up to date even if View() hasn't run since last state change.
+		if len(m.hudHits) != lay.BodyH {
+			_ = m.renderHUD(lay.RightW, lay.BodyH)
+		}
+		if msg.Y < len(m.hudHits) {
+			hit := m.hudHits[msg.Y]
+			switch hit.kind {
+			case hudHitInsertValue:
+				m.selectedIdx = hit.index
+				m.injectIntoPTY(hit.value + " ")
+				m.focus = FocusCLI
+				return m, nil
+
+			case hudHitInsertPolicy:
+				m.selectedIdx = hit.index
+				m.injectIntoPTY(hit.value + " ")
+				m.focus = FocusCLI
+				return m, m.fetchPrefixSetsForSelectedPolicy()
+
+			case hudHitInspectSchema:
+				return m, m.inspectSchemaPath(hit.schemaPath)
+
+			case hudHitCopyGNMI:
+				return m, m.copyGNMIPathCmd(hit.value)
+			}
+		}
+		m.focus = FocusHUD
+		return m, nil
+	}
+
+	// Left PTY Pane click -> Click-to-Inspect YANG X-Ray!
+	if msg.X >= 0 && msg.X < lay.LeftW && msg.Y >= 0 && msg.Y < lay.BodyH {
+		m.focus = FocusCLI
+		return m, m.handleLeftPaneClick(msg.X, msg.Y)
+	}
+
+	return m, nil
+}
+
+// handleLeftPaneClick maps a viewport coordinate in the left sr_cli pane to the scrollback+screen
+// buffer, resolves the clicked line via parser.ResolveClickedLine, opens the HUD in YANG X-Ray
+// mode, and kicks off async live state / referenced object fetches.
+func (m *Model) handleLeftPaneClick(col, row int) tea.Cmd {
+	allLines, sbCount, _, _ := extractBufferLines(m.emu, clickContextScroll)
+	if len(allLines) == 0 {
+		return nil
+	}
+
+	absRow := sbCount - m.leftScrollOffset + row
+	if absRow < 0 {
+		absRow = 0
+	}
+	if absRow >= len(allLines) {
+		absRow = len(allLines) - 1
+	}
+
+	target := parser.ResolveClickedLine(allLines, absRow, col, m.cliCtx, m.cfg.Schema)
+	if target.SchemaPath == "" && target.ReconstructedPath == "" {
+		return nil
+	}
+
+	// Automatically open HUD if collapsed and switch to YANG X-Ray tab.
+	if !m.hudOpen {
+		m.hudOpen = true
+		m.applyLayoutResize()
+	}
+	m.activeTab = HUDTabXRay
+	m.xrayScroll = 0
+
+	tCopy := target
+	m.xrayTarget = &tCopy
+	m.xrayNode = m.lookupSchemaWithFallback(target.SchemaPath)
+	m.xrayStateValue = ""
+	m.xrayStateErr = nil
+	m.xrayPolicy = nil
+	m.xrayPolicyLoading = false
+	m.xrayPrefixSet = nil
+	m.xrayFetchSeq++
+	seq := m.xrayFetchSeq
+
+	var cmds []tea.Cmd
+
+	// Async live operational/running state lookup.
+	if m.dataConnected() && target.ReconstructedPath != "" && target.ReconstructedPath != "/" {
+		m.xrayStateLoading = true
+		cmds = append(cmds, fetchStateValueCmd(m.cfg.Data, seq, target.ReconstructedPath))
+	} else {
+		m.xrayStateLoading = false
+	}
+
+	// Auto-fetch referenced object when clicking a leafref value (e.g. `import-policy [ IMPORT-SPINE ]`).
+	if m.dataConnected() && target.ReferencedValue != "" {
+		lrTarget := ""
+		if m.xrayNode != nil && m.xrayNode.LeafRefTarget != "" {
+			lrTarget = model.NormalizePath(m.xrayNode.LeafRefTarget)
+		} else {
+			lrTarget, _ = inferHeuristicLeafRef(target.SchemaPath, parser.NormalizedPath{}, m.cliCtx)
+		}
+
+		switch {
+		case isPolicyLeafRef(lrTarget):
+			m.xrayPolicyLoading = true
+			cmds = append(cmds, fetchPolicyDetailCmd(m.cfg.Data, seq, target.ReferencedValue))
+
+		case isPrefixSetLeafRef(lrTarget):
+			if ps, ok := m.prefixSets[target.ReferencedValue]; ok {
+				m.xrayPrefixSet = ps
+			} else if !m.prefixSetsLoading[target.ReferencedValue] {
+				m.prefixSetsLoading[target.ReferencedValue] = true
+				cmds = append(cmds, fetchPrefixSetCmd(m.cfg.Data, target.ReferencedValue))
+			}
+
+		case isInterfaceLeafRef(lrTarget):
+			if len(m.interfaces) == 0 && !m.ifacesLoading {
+				m.ifacesLoading = true
+				m.fetchSeq++
+				cmds = append(cmds, fetchInterfacesCmd(m.cfg.Data, m.fetchSeq))
+			}
+		}
+	}
+
+	return tea.Batch(cmds...)
+}
+
+// inspectSchemaPath switches YANG X-Ray to inspect an arbitrary normalized YANG schema path
+// (e.g. following a LeafRef link or selecting a child node in Context Overview).
+func (m *Model) inspectSchemaPath(schemaPath string) tea.Cmd {
+	norm := model.NormalizePath(schemaPath)
+	if !m.hudOpen {
+		m.hudOpen = true
+		m.applyLayoutResize()
+	}
+	m.activeTab = HUDTabXRay
+	m.xrayScroll = 0
+	m.xrayTarget = &model.ClickedTarget{
+		SchemaPath:        norm,
+		ReconstructedPath: norm,
+		Source:            model.ClickSourceUnknown,
+	}
+	m.xrayNode = m.lookupSchemaWithFallback(norm)
+	m.xrayStateValue = ""
+	m.xrayStateErr = nil
+	m.xrayStateLoading = false
+	m.xrayPolicy = nil
+	m.xrayPolicyLoading = false
+	m.xrayPrefixSet = nil
+	return nil
+}
+
+func (m *Model) lookupSchemaWithFallback(schemaPath string) *model.SchemaNode {
+	if m.cfg.Schema == nil || schemaPath == "" {
+		return nil
+	}
+	p := model.NormalizePath(schemaPath)
+	if n, ok := m.cfg.Schema.Lookup(p); ok {
+		return n
+	}
+	// Walk upward one parent if exact leaf isn't indexed.
+	if idx := strings.LastIndexByte(p, '/'); idx > 0 {
+		if n, ok := m.cfg.Schema.Lookup(p[:idx]); ok {
+			return n
+		}
+	}
+	return nil
+}
+
+// EvaluateContextNow synchronously parses the current VT screen buffer and returns any
+// async DataProvider commands needed for the resolved contextual HUD view.
+func (m *Model) EvaluateContextNow() tea.Cmd {
+	lines, cursorRow, _ := extractContextScreenLines(m.emu)
+	prevView := m.resolved.ViewKind
+	prevTarget := m.resolved.LeafRefTarget
+	prevSchemaPath := m.resolved.SchemaPath
+
+	m.cliCtx = parser.ParsePromptAndLine(lines, cursorRow)
+	m.resolved = resolveActiveContext(m.cliCtx, m.cfg.Schema)
+
+	// Reset selection index when switching to a different contextual view or container.
+	if m.resolved.ViewKind != prevView || m.resolved.LeafRefTarget != prevTarget || m.resolved.SchemaPath != prevSchemaPath {
+		m.selectedIdx = 0
+		m.contextScroll = 0
+	}
+
+	return m.fetchContextDataCmd(false)
+}
+
+func (m *Model) forceRefreshCmd() tea.Cmd {
+	m.ifacesFetchedAt = time.Time{}
+	m.policiesFetchedAt = time.Time{}
+	m.genericFetchedAt = time.Time{}
+	m.prefixSets = make(map[string]*model.PrefixSetInfo)
+	m.prefixSetsLoading = make(map[string]bool)
+
+	var cmds []tea.Cmd
+	if cmd := m.EvaluateContextNow(); cmd != nil {
+		cmds = append(cmds, cmd)
+	}
+	if cmd := m.fetchContextDataCmd(true); cmd != nil {
+		cmds = append(cmds, cmd)
+	}
+	// Also refresh active X-Ray live state if viewing X-Ray.
+	if m.activeTab == HUDTabXRay && m.xrayTarget != nil && m.dataConnected() {
+		m.xrayFetchSeq++
+		seq := m.xrayFetchSeq
+		if m.xrayTarget.ReconstructedPath != "" && m.xrayTarget.ReconstructedPath != "/" {
+			m.xrayStateLoading = true
+			cmds = append(cmds, fetchStateValueCmd(m.cfg.Data, seq, m.xrayTarget.ReconstructedPath))
+		}
+		if m.xrayPolicy != nil {
+			m.xrayPolicyLoading = true
+			cmds = append(cmds, fetchPolicyDetailCmd(m.cfg.Data, seq, m.xrayPolicy.Name))
+		}
+	}
+	return tea.Batch(cmds...)
+}
+
+func (m *Model) fetchContextDataCmd(force bool) tea.Cmd {
+	if !m.dataConnected() {
+		return nil
+	}
+	now := time.Now()
+	var cmds []tea.Cmd
+
+	switch m.resolved.ViewKind {
+	case HUDViewInterfaceLeafRef:
+		if force || (!m.ifacesLoading && (len(m.interfaces) == 0 || now.Sub(m.ifacesFetchedAt) > dataCacheTTL)) {
+			m.ifacesLoading = true
+			m.fetchSeq++
+			cmds = append(cmds, fetchInterfacesCmd(m.cfg.Data, m.fetchSeq))
+		}
+
+	case HUDViewPolicyLeafRef:
+		if force || (!m.policiesLoading && (len(m.policies) == 0 || now.Sub(m.policiesFetchedAt) > dataCacheTTL)) {
+			m.policiesLoading = true
+			m.fetchSeq++
+			cmds = append(cmds, fetchPoliciesCmd(m.cfg.Data, m.fetchSeq))
+		} else if cmd := m.fetchPrefixSetsForSelectedPolicy(); cmd != nil {
+			cmds = append(cmds, cmd)
+		}
+
+	case HUDViewGenericLeafRef:
+		target := m.resolved.LeafRefTarget
+		if target != "" && (force || (!m.genericLoading && (m.genericTarget != target || now.Sub(m.genericFetchedAt) > dataCacheTTL))) {
+			m.genericLoading = true
+			m.genericTarget = target
+			m.fetchSeq++
+			cmds = append(cmds, fetchGenericLeafRefCmd(m.cfg.Data, m.fetchSeq, target))
+		}
+	}
+
+	return tea.Batch(cmds...)
+}
+
+func (m *Model) fetchPrefixSetsForSelectedPolicy() tea.Cmd {
+	pols := m.visiblePolicies()
+	if len(pols) == 0 {
+		return nil
+	}
+	idx := clampIndex(m.selectedIdx, len(pols))
+	return m.fetchPrefixSetsForPolicy(&pols[idx])
+}
+
+func (m *Model) fetchPrefixSetsForPolicy(pol *model.RoutingPolicyInfo) tea.Cmd {
+	if pol == nil || !m.dataConnected() {
+		return nil
+	}
+	var cmds []tea.Cmd
+	for _, st := range pol.Statements {
+		psName := st.Match.PrefixSet
+		if psName == "" {
+			continue
+		}
+		if _, cached := m.prefixSets[psName]; cached {
+			continue
+		}
+		if m.prefixSetsLoading[psName] {
+			continue
+		}
+		m.prefixSetsLoading[psName] = true
+		cmds = append(cmds, fetchPrefixSetCmd(m.cfg.Data, psName))
+	}
+	return tea.Batch(cmds...)
+}
+
+func (m *Model) copyCurrentGNMIPathCmd() tea.Cmd {
+	var path string
+	if m.activeTab == HUDTabXRay && (m.xrayTarget != nil || m.xrayNode != nil) {
+		path = buildGNMIPathForTarget(m.xrayTarget, m.xrayNode, m.cfg.Schema)
+	} else {
+		path = m.resolved.GNMIPath
+	}
+	return m.copyGNMIPathCmd(path)
+}
+
+func (m *Model) copyGNMIPathCmd(path string) tea.Cmd {
+	if path == "" {
+		return nil
+	}
+	seq := formatOSC52(path)
+	writer := m.writeClipboard
+	return func() tea.Msg {
+		var err error
+		if writer != nil {
+			err = writer(seq)
+		}
+		return clipboardStatusMsg{text: "Copied gNMI", err: err}
+	}
+}
+
+func (m *Model) toggleHUD() {
+	m.hudOpen = !m.hudOpen
+	if !m.hudOpen {
+		m.focus = FocusCLI
+	}
+	m.applyLayoutResize()
+}
+
+func (m *Model) applyLayoutResize() {
+	m.layout = computeLayout(m.width, m.height, m.hudOpen)
+	if !m.layout.ShowHUD {
+		m.focus = FocusCLI
+	}
+	if m.emu != nil {
+		m.emu.Resize(m.layout.LeftW, m.layout.BodyH)
+	}
+	if m.resizePTY != nil {
+		_ = m.resizePTY(m.layout.LeftW, m.layout.BodyH)
+	}
+}
+
+func (m *Model) injectIntoPTY(s string) {
+	if s == "" || m.writeInput == nil {
+		return
+	}
+	_ = m.writeInput([]byte(s))
+}
+
+func (m *Model) dataConnected() bool {
+	return m.cfg.Data != nil && m.cfg.Data.Connected()
+}
+
+func (m *Model) visibleSubinterfaces() []model.SubinterfaceInfo {
+	return flattenSubinterfaces(m.interfaces, m.resolved.FilterToken)
+}
+
+func (m *Model) visiblePolicies() []model.RoutingPolicyInfo {
+	return filterPolicies(m.policies, m.resolved.FilterToken)
+}
+
+func (m *Model) visibleGenericCandidates() []model.LeafRefCandidate {
+	return filterGenericCandidates(m.genericItems, m.resolved.FilterToken)
+}
+
+func (m *Model) visibleOverviewChildren() []*model.SchemaNode {
+	if m.cfg.Schema == nil {
+		return nil
+	}
+	path := m.resolved.SchemaPath
+	if path == "" {
+		path = "/"
+	}
+	children := m.cfg.Schema.Children(path)
+	if len(children) == 0 {
+		return nil
+	}
+	out := make([]*model.SchemaNode, len(children))
+	copy(out, children)
+	sort.Slice(out, func(i, j int) bool {
+		return out[i].Name < out[j].Name
+	})
+	return out
+}
+
+func (m *Model) findSubinterfaceByName(name string) *model.SubinterfaceInfo {
+	for i := range m.interfaces {
+		for j := range m.interfaces[i].Subinterfaces {
+			if m.interfaces[i].Subinterfaces[j].Name == name {
+				s := m.interfaces[i].Subinterfaces[j]
+				return &s
+			}
+		}
+	}
+	return nil
+}
+
+func (m *Model) candidateValueAt(idx int) (string, bool) {
+	if idx < 0 {
+		return "", false
+	}
+	switch m.resolved.ViewKind {
+	case HUDViewInterfaceLeafRef:
+		subs := m.visibleSubinterfaces()
+		if idx < len(subs) {
+			return subs[idx].Name, true
+		}
+	case HUDViewPolicyLeafRef:
+		pols := m.visiblePolicies()
+		if idx < len(pols) {
+			return pols[idx].Name, true
+		}
+	case HUDViewGenericLeafRef:
+		items := m.visibleGenericCandidates()
+		if idx < len(items) {
+			return items[idx].Value, true
+		}
+	}
+	return "", false
+}
+
+func (m *Model) currentListCount() int {
+	switch m.resolved.ViewKind {
+	case HUDViewInterfaceLeafRef:
+		return len(m.visibleSubinterfaces())
+	case HUDViewPolicyLeafRef:
+		return len(m.visiblePolicies())
+	case HUDViewGenericLeafRef:
+		return len(m.visibleGenericCandidates())
+	default:
+		return len(m.visibleOverviewChildren())
+	}
+}
+
+func (m *Model) currentScrollOffset() int {
+	if m.activeTab == HUDTabXRay {
+		return m.xrayScroll
+	}
+	return m.contextScroll
+}
+
+func (m *Model) setCurrentScrollOffset(v int) {
+	if m.activeTab == HUDTabXRay {
+		m.xrayScroll = v
+	} else {
+		m.contextScroll = v
+	}
+}
+
+// Exported accessors and test helpers.
+
+// Layout returns the currently computed terminal pane layout.
+func (m *Model) Layout() Layout { return m.layout }
+
+// HUDOpen reports whether the right HUD panel is currently expanded.
+func (m *Model) HUDOpen() bool { return m.hudOpen }
+
+// Focus returns which pane currently holds keyboard focus.
+func (m *Model) Focus() FocusPane { return m.focus }
+
+// ActiveTab returns the currently selected right HUD tab.
+func (m *Model) ActiveTab() HUDTab { return m.activeTab }
+
+// ActiveView returns the currently active contextual view kind.
+func (m *Model) ActiveView() HUDViewKind { return m.resolved.ViewKind }
+
+// MouseEnabled reports whether terminal mouse capture is currently enabled.
+func (m *Model) MouseEnabled() bool { return m.mouseEnabled }
+
+// CLIContext returns the latest parsed SR Linux CLIContext.
+func (m *Model) CLIContext() model.CLIContext { return m.cliCtx }
+
+// XRayTarget returns the most recently inspected ClickedTarget, if any.
+func (m *Model) XRayTarget() *model.ClickedTarget { return m.xrayTarget }
+
+// XRayNode returns the SchemaNode currently displayed in YANG X-Ray, if any.
+func (m *Model) XRayNode() *model.SchemaNode { return m.xrayNode }
+
+// FeedVTOutput writes terminal output directly into the VT100 emulator (useful for tests).
+func (m *Model) FeedVTOutput(data []byte) {
+	if m.emu != nil && len(data) > 0 {
+		_, _ = m.emu.Write(data)
+	}
+}
+
+// SetInputWriter installs a custom writer for bytes forwarded/injected into the child PTY.
+func (m *Model) SetInputWriter(fn func([]byte) error) {
+	m.writeInput = fn
+}
+
+// SetClipboardWriter installs a custom writer for OSC 52 clipboard escape sequences.
+func (m *Model) SetClipboardWriter(fn func(string) error) {
+	m.writeClipboard = fn
+}

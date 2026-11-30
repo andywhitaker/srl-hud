@@ -1,0 +1,1056 @@
+package tui
+
+import (
+	"fmt"
+	"sort"
+	"strings"
+
+	"github.com/charmbracelet/lipgloss"
+
+	"srl-hud/internal/model"
+)
+
+// hudHitKind classifies clickable actions inside the right HUD panel.
+type hudHitKind int
+
+const (
+	hudHitNone hudHitKind = iota
+	hudHitInsertValue
+	hudHitInsertPolicy
+	hudHitInspectSchema
+	hudHitCopyGNMI
+)
+
+// hudHit records a clickable row in the rendered right HUD content.
+type hudHit struct {
+	kind       hudHitKind
+	value      string
+	schemaPath string
+	index      int
+}
+
+type hudRenderedRow struct {
+	text string
+	hit  hudHit
+}
+
+// renderHUD renders the right HUD panel (width x height) and updates the hit map
+// for mouse clicks inside the HUD.
+func (m *Model) renderHUD(width, height int) []string {
+	lines := make([]string, height)
+	m.hudHits = make([]hudHit, height)
+	if width <= 0 || height <= 0 {
+		return lines
+	}
+
+	// Row 0: Tab header bar.
+	lines[0] = m.renderHUDHeader(width)
+	if height == 1 {
+		return lines
+	}
+
+	// Row 1: Subtle divider rule.
+	lines[1] = m.styles.subtleRule.Render(strings.Repeat("─", width))
+	if height == 2 {
+		return lines
+	}
+
+	contentH := height - 2
+	innerW := max(10, width-2)
+
+	var contentRows []hudRenderedRow
+	if m.activeTab == HUDTabXRay {
+		contentRows = m.buildXRayRows(innerW)
+	} else {
+		switch m.resolved.ViewKind {
+		case HUDViewInterfaceLeafRef:
+			contentRows = m.buildInterfaceLeafRefRows(innerW)
+		case HUDViewPolicyLeafRef:
+			contentRows = m.buildPolicyLeafRefRows(innerW)
+		case HUDViewGenericLeafRef:
+			contentRows = m.buildGenericLeafRefRows(innerW)
+		default:
+			contentRows = m.buildOverviewRows(innerW)
+		}
+	}
+
+	// Keep selected candidate/child row scrolled into view when HUD is focused.
+	scroll := m.currentScrollOffset()
+	if m.activeTab == HUDTabContext && m.focus == FocusHUD {
+		for rowIdx, r := range contentRows {
+			if r.hit.kind != hudHitNone && r.hit.index == m.selectedIdx {
+				if rowIdx < scroll {
+					scroll = rowIdx
+				} else if rowIdx >= scroll+contentH {
+					scroll = rowIdx - contentH + 1
+				}
+				m.setCurrentScrollOffset(scroll)
+				break
+			}
+		}
+	}
+	maxScroll := max(0, len(contentRows)-contentH)
+	if scroll > maxScroll {
+		scroll = maxScroll
+		m.setCurrentScrollOffset(scroll)
+	}
+	if scroll < 0 {
+		scroll = 0
+		m.setCurrentScrollOffset(0)
+	}
+
+	for i := 0; i < contentH; i++ {
+		viewRow := i + 2
+		srcIdx := scroll + i
+		if srcIdx < len(contentRows) {
+			lines[viewRow] = fitStyledLine(" "+contentRows[srcIdx].text, width)
+			m.hudHits[viewRow] = contentRows[srcIdx].hit
+		} else {
+			lines[viewRow] = strings.Repeat(" ", width)
+		}
+	}
+
+	return lines
+}
+
+func (m *Model) renderHUDHeader(width int) string {
+	ctxLabel := " 1:Context "
+	xrayLabel := " 2:X-Ray "
+	var tab1, tab2 string
+	if m.activeTab == HUDTabContext {
+		tab1 = m.styles.tabActive.Render(ctxLabel)
+		tab2 = m.styles.tabInactive.Render(xrayLabel)
+	} else {
+		tab1 = m.styles.tabInactive.Render(ctxLabel)
+		tab2 = m.styles.tabActive.Render(xrayLabel)
+	}
+
+	focusTag := ""
+	if m.focus == FocusHUD {
+		focusTag = m.styles.badgeConfig.Render("HUD") + " "
+	}
+	closeTag := m.styles.muted.Render("[×]")
+
+	left := tab1 + tab2
+	right := focusTag + closeTag
+	leftW := lipgloss.Width(left)
+	rightW := lipgloss.Width(right)
+
+	gap := width - leftW - rightW
+	if gap < 1 {
+		return fitStyledLine(left+" "+closeTag, width)
+	}
+	fill := m.styles.hudHeader.Render(strings.Repeat(" ", gap))
+	return fitStyledLine(left+fill+right, width)
+}
+
+// buildInterfaceLeafRefRows renders the contextual subinterface table with
+// status dots, IP summaries, descriptions, and [FREE] vs [vrf] binding badges.
+func (m *Model) buildInterfaceLeafRefRows(w int) []hudRenderedRow {
+	var rows []hudRenderedRow
+	add := func(text string, hit hudHit) {
+		rows = append(rows, hudRenderedRow{text: text, hit: hit})
+	}
+
+	add(m.styles.sectionTitle.Render("INTERFACE BINDING (leafref)"), hudHit{})
+	targetHint := m.resolved.LeafRefTarget
+	if targetHint == "" {
+		targetHint = "/interface/subinterface/name"
+	}
+	add(m.styles.muted.Render(truncatePlain("Target: "+targetHint, w)), hudHit{})
+
+	if m.resolved.FilterToken != "" {
+		add(m.styles.keyLabel.Render("Filter: ")+m.styles.valueText.Render(truncatePlain(m.resolved.FilterToken, max(4, w-8))), hudHit{})
+	}
+	add(m.styles.subtleRule.Render(strings.Repeat("─", w)), hudHit{})
+
+	if !m.dataConnected() {
+		add(m.styles.badgeWarn.Render("YANG-only mode (no live gNMI)"), hudHit{})
+		add(m.styles.muted.Render("Connect gNMI to list free/bound ports."), hudHit{})
+		return rows
+	}
+	if m.ifacesLoading && len(m.interfaces) == 0 {
+		add(m.styles.muted.Render("Loading interfaces from datastore..."), hudHit{})
+		return rows
+	}
+	if m.ifacesErr != nil && len(m.interfaces) == 0 {
+		add(m.styles.badgeReject.Render("Fetch error: "+truncatePlain(m.ifacesErr.Error(), max(6, w-13))), hudHit{})
+		return rows
+	}
+
+	subs := m.visibleSubinterfaces()
+	if len(subs) == 0 {
+		add(m.styles.muted.Render("No matching subinterfaces."), hudHit{})
+		return rows
+	}
+
+	freeCount := 0
+	for _, s := range subs {
+		if s.NetworkInstance == "" {
+			freeCount++
+		}
+	}
+	summary := fmt.Sprintf("%d subinterfaces (%d free) • Alt+1..9 / Click", len(subs), freeCount)
+	add(m.styles.muted.Render(truncatePlain(summary, w)), hudHit{})
+
+	sel := clampIndex(m.selectedIdx, len(subs))
+	for i, sub := range subs {
+		isSel := i == sel && m.focus == FocusHUD
+		rows = append(rows, m.formatSubinterfaceRow(i, sub, w, isSel))
+	}
+
+	// Selected interface detail card at bottom.
+	if sel >= 0 && sel < len(subs) {
+		sub := subs[sel]
+		add("", hudHit{})
+		add(m.styles.subtleRule.Render(strings.Repeat("─", w)), hudHit{})
+		add(m.styles.sectionTitle.Render("SELECTED: "+truncatePlain(sub.Name, max(6, w-10))), hudHit{})
+		if sub.Description != "" {
+			for _, wl := range wrapText("Desc: "+sub.Description, w) {
+				add(m.styles.body.Render(wl), hudHit{})
+			}
+		}
+		if len(sub.IPv4Addrs) > 0 {
+			add(m.styles.keyLabel.Render("IPv4: ")+m.styles.codeText.Render(truncatePlain(strings.Join(sub.IPv4Addrs, ", "), max(4, w-6))), hudHit{})
+		}
+		if len(sub.IPv6Addrs) > 0 {
+			add(m.styles.keyLabel.Render("IPv6: ")+m.styles.codeText.Render(truncatePlain(strings.Join(sub.IPv6Addrs, ", "), max(4, w-6))), hudHit{})
+		}
+		stateStr := fmt.Sprintf("Admin: %s  Oper: %s", emptyFallback(sub.AdminState, "-"), emptyFallback(sub.OperState, "-"))
+		if sub.MTU > 0 {
+			stateStr += fmt.Sprintf("  MTU: %d", sub.MTU)
+		}
+		add(m.styles.muted.Render(truncatePlain(stateStr, w)), hudHit{})
+	}
+
+	return rows
+}
+
+func (m *Model) formatSubinterfaceRow(idx int, sub model.SubinterfaceInfo, w int, selected bool) hudRenderedRow {
+	hit := hudHit{
+		kind:  hudHitInsertValue,
+		value: sub.Name,
+		index: idx,
+	}
+
+	// Quick-key prefix: "[1] " .. "[9] " or "    "
+	keyPrefix := "    "
+	if idx < 9 {
+		keyPrefix = fmt.Sprintf("[%d] ", idx+1)
+	}
+
+	// Status dot.
+	isUp := strings.EqualFold(sub.OperState, "up")
+	dot := "✕"
+	dotStyle := m.styles.statusDown
+	if isUp {
+		dot = "●"
+		dotStyle = m.styles.statusUp
+	}
+
+	// Badge: [FREE] vs [vrf-name].
+	badgeText := "[FREE]"
+	badgeStyle := m.styles.badgeFree
+	if sub.NetworkInstance != "" {
+		badgeText = "[" + truncatePlain(sub.NetworkInstance, 10) + "]"
+		badgeStyle = m.styles.badgeBound
+	}
+
+	// Compute dynamic column widths safely (pad plain strings BEFORE styling!).
+	badgeW := len(badgeText)
+	prefixW := 4 + 2 // keyPrefix(4) + dot + space(2)
+	remain := w - prefixW - badgeW - 1
+	if remain < 8 {
+		remain = 8
+	}
+
+	nameW := min(16, remain)
+	ipOrDesc := ""
+	if len(sub.IPv4Addrs) > 0 {
+		ipOrDesc = sub.IPv4Addrs[0]
+	} else if len(sub.IPv6Addrs) > 0 {
+		ipOrDesc = sub.IPv6Addrs[0]
+	} else if sub.Description != "" {
+		ipOrDesc = sub.Description
+	}
+
+	extraW := remain - nameW - 1
+	if selected {
+		var plain strings.Builder
+		plain.WriteString(keyPrefix)
+		plain.WriteString(dot)
+		plain.WriteByte(' ')
+		plain.WriteString(padPlainRight(sub.Name, nameW))
+		if extraW >= 6 {
+			plain.WriteByte(' ')
+			plain.WriteString(padPlainRight(ipOrDesc, extraW))
+		}
+		plain.WriteByte(' ')
+		plain.WriteString(badgeText)
+		return hudRenderedRow{
+			text: m.styles.rowSelected.Render(padPlainRight(plain.String(), w)),
+			hit:  hit,
+		}
+	}
+
+	var sb strings.Builder
+	sb.WriteString(m.styles.quickKeyBadge.Render(keyPrefix))
+	sb.WriteString(dotStyle.Render(dot))
+	sb.WriteByte(' ')
+	sb.WriteString(m.styles.valueText.Render(padPlainRight(sub.Name, nameW)))
+	if extraW >= 6 {
+		sb.WriteByte(' ')
+		sb.WriteString(m.styles.muted.Render(padPlainRight(ipOrDesc, extraW)))
+	}
+	sb.WriteByte(' ')
+	sb.WriteString(badgeStyle.Render(badgeText))
+
+	return hudRenderedRow{text: sb.String(), hit: hit}
+}
+
+// buildPolicyLeafRefRows renders the routing policy selector and full inline statement +
+// prefix-set CIDR preview for the currently selected or matched policy.
+func (m *Model) buildPolicyLeafRefRows(w int) []hudRenderedRow {
+	var rows []hudRenderedRow
+	add := func(text string, hit hudHit) {
+		rows = append(rows, hudRenderedRow{text: text, hit: hit})
+	}
+
+	add(m.styles.sectionTitle.Render("ROUTING POLICIES (leafref)"), hudHit{})
+	if m.resolved.FilterToken != "" {
+		add(m.styles.keyLabel.Render("Filter: ")+m.styles.valueText.Render(truncatePlain(m.resolved.FilterToken, max(4, w-8))), hudHit{})
+	}
+	add(m.styles.subtleRule.Render(strings.Repeat("─", w)), hudHit{})
+
+	if !m.dataConnected() {
+		add(m.styles.badgeWarn.Render("YANG-only mode (no live gNMI)"), hudHit{})
+		add(m.styles.muted.Render("Connect gNMI to inspect live policies."), hudHit{})
+		return rows
+	}
+	if m.policiesLoading && len(m.policies) == 0 {
+		add(m.styles.muted.Render("Loading routing policies..."), hudHit{})
+		return rows
+	}
+	if m.policiesErr != nil && len(m.policies) == 0 {
+		add(m.styles.badgeReject.Render("Fetch error: "+truncatePlain(m.policiesErr.Error(), max(6, w-13))), hudHit{})
+		return rows
+	}
+
+	pols := m.visiblePolicies()
+	if len(pols) == 0 {
+		add(m.styles.muted.Render("No matching routing policies."), hudHit{})
+		return rows
+	}
+
+	add(m.styles.muted.Render(truncatePlain(fmt.Sprintf("%d policies • Alt+1..9 / Click to insert", len(pols)), w)), hudHit{})
+
+	sel := clampIndex(m.selectedIdx, len(pols))
+	for i, p := range pols {
+		isSel := i == sel
+		keyPrefix := "    "
+		if i < 9 {
+			keyPrefix = fmt.Sprintf("[%d] ", i+1)
+		}
+		meta := fmt.Sprintf("(%d stmts)", len(p.Statements))
+		nameW := max(8, w-4-len(meta)-1)
+		hit := hudHit{
+			kind:  hudHitInsertPolicy,
+			value: p.Name,
+			index: i,
+		}
+		if isSel && m.focus == FocusHUD {
+			plain := keyPrefix + padPlainRight(p.Name, nameW) + " " + meta
+			add(m.styles.rowSelected.Render(padPlainRight(plain, w)), hit)
+		} else if isSel {
+			line := m.styles.quickKeyBadge.Render(keyPrefix) +
+				m.styles.pathText.Render(padPlainRight(p.Name, nameW)) + " " +
+				m.styles.muted.Render(meta)
+			add(line, hit)
+		} else {
+			line := m.styles.quickKeyBadge.Render(keyPrefix) +
+				m.styles.valueText.Render(padPlainRight(p.Name, nameW)) + " " +
+				m.styles.muted.Render(meta)
+			add(line, hit)
+		}
+	}
+
+	// Render full statement + inline prefix-set preview for the selected policy!
+	if sel >= 0 && sel < len(pols) {
+		add("", hudHit{})
+		add(m.styles.subtleRule.Render(strings.Repeat("─", w)), hudHit{})
+		rows = append(rows, m.buildPolicyPreviewRows(&pols[sel], w)...)
+	}
+
+	return rows
+}
+
+// buildPolicyPreviewRows renders a routing policy's statements, match conditions
+// (including inline prefix-set CIDRs!), actions, and default-action.
+func (m *Model) buildPolicyPreviewRows(pol *model.RoutingPolicyInfo, w int) []hudRenderedRow {
+	var rows []hudRenderedRow
+	add := func(text string) {
+		rows = append(rows, hudRenderedRow{text: text})
+	}
+	if pol == nil {
+		return rows
+	}
+
+	add(m.styles.sectionTitle.Render("POLICY: " + truncatePlain(pol.Name, max(6, w-8))))
+
+	if len(pol.Statements) == 0 {
+		add(m.styles.muted.Render("  (no statements)"))
+	}
+	for _, st := range pol.Statements {
+		add(m.styles.title.Render("▸ statement " + truncatePlain(st.Name, max(6, w-12))))
+
+		// Match criteria.
+		var matches []string
+		if st.Match.Protocol != "" {
+			matches = append(matches, "protocol="+st.Match.Protocol)
+		}
+		if len(st.Match.Family) > 0 {
+			matches = append(matches, "family="+strings.Join(st.Match.Family, ","))
+		}
+		if st.Match.PrefixSet != "" {
+			matches = append(matches, "prefix-set="+st.Match.PrefixSet)
+		}
+		if st.Match.CommunitySet != "" {
+			matches = append(matches, "community="+st.Match.CommunitySet)
+		}
+		if st.Match.BGPASPathSet != "" {
+			matches = append(matches, "as-path="+st.Match.BGPASPathSet)
+		}
+		if st.Match.BGPASPathLength != "" {
+			matches = append(matches, "as-path-len="+st.Match.BGPASPathLength)
+		}
+		if len(st.Match.Extra) > 0 {
+			keys := make([]string, 0, len(st.Match.Extra))
+			for k := range st.Match.Extra {
+				keys = append(keys, k)
+			}
+			sort.Strings(keys)
+			for _, k := range keys {
+				matches = append(matches, k+"="+st.Match.Extra[k])
+			}
+		}
+
+		if len(matches) > 0 {
+			for idx, wl := range wrapText(strings.Join(matches, ", "), max(8, w-9)) {
+				prefix := "  match: "
+				if idx > 0 {
+					prefix = "         "
+				}
+				add(m.styles.keyLabel.Render(prefix) + m.styles.body.Render(wl))
+			}
+		}
+
+		// Inline resolved prefix-set CIDRs!
+		if st.Match.PrefixSet != "" {
+			if ps, ok := m.prefixSets[st.Match.PrefixSet]; ok && ps != nil {
+				for _, entry := range ps.Prefixes {
+					cidr := entry.IPPrefix
+					if entry.MaskLengthRange != "" {
+						cidr += " (" + entry.MaskLengthRange + ")"
+					}
+					add(m.styles.muted.Render("    • ") + m.styles.codeText.Render(truncatePlain(cidr, max(6, w-6))))
+				}
+			} else if m.prefixSetsLoading[st.Match.PrefixSet] {
+				add(m.styles.muted.Render("    • loading prefix-set..."))
+			}
+		}
+
+		// Action + attribute modifications.
+		res := emptyFallback(st.Action.PolicyResult, "next-statement")
+		actStyle := m.styles.badgeNeutral
+		switch strings.ToLower(res) {
+		case "accept":
+			actStyle = m.styles.badgeAccept
+		case "reject":
+			actStyle = m.styles.badgeReject
+		}
+		actLine := m.styles.keyLabel.Render("  action: ") + actStyle.Render(res)
+		add(actLine)
+
+		var mods []string
+		if st.Action.LocalPreference != "" {
+			mods = append(mods, "local-pref="+st.Action.LocalPreference)
+		}
+		if st.Action.MED != "" {
+			mods = append(mods, "med="+st.Action.MED)
+		}
+		if st.Action.ASPathPrepend != "" {
+			mods = append(mods, "as-prepend="+st.Action.ASPathPrepend)
+		}
+		if len(st.Action.Communities) > 0 {
+			mods = append(mods, "comm=["+strings.Join(st.Action.Communities, ",")+"]")
+		}
+		if st.Action.NextHop != "" {
+			mods = append(mods, "next-hop="+st.Action.NextHop)
+		}
+		mods = append(mods, st.Action.Modifications...)
+		if len(mods) > 0 {
+			for _, wl := range wrapText("set: "+strings.Join(mods, ", "), max(8, w-4)) {
+				add("    " + m.styles.codeText.Render(wl))
+			}
+		}
+	}
+
+	if pol.DefaultAction != "" {
+		defStyle := m.styles.badgeNeutral
+		if strings.EqualFold(pol.DefaultAction, "accept") {
+			defStyle = m.styles.badgeAccept
+		} else if strings.EqualFold(pol.DefaultAction, "reject") {
+			defStyle = m.styles.badgeReject
+		}
+		add(m.styles.keyLabel.Render("default-action: ") + defStyle.Render(pol.DefaultAction))
+	}
+
+	return rows
+}
+
+// buildGenericLeafRefRows renders filterable clickable candidates for any other YANG leafref.
+func (m *Model) buildGenericLeafRefRows(w int) []hudRenderedRow {
+	var rows []hudRenderedRow
+	add := func(text string, hit hudHit) {
+		rows = append(rows, hudRenderedRow{text: text, hit: hit})
+	}
+
+	add(m.styles.sectionTitle.Render("CANDIDATES (leafref)"), hudHit{})
+	add(m.styles.muted.Render(truncatePlain("Target: "+m.resolved.LeafRefTarget, w)), hudHit{})
+	if m.resolved.FilterToken != "" {
+		add(m.styles.keyLabel.Render("Filter: ")+m.styles.valueText.Render(truncatePlain(m.resolved.FilterToken, max(4, w-8))), hudHit{})
+	}
+	add(m.styles.subtleRule.Render(strings.Repeat("─", w)), hudHit{})
+
+	if !m.dataConnected() {
+		add(m.styles.badgeWarn.Render("YANG-only mode (no live gNMI)"), hudHit{})
+		add(m.styles.muted.Render("Connect gNMI to populate live leafref values."), hudHit{})
+		return rows
+	}
+	if m.genericLoading && len(m.genericItems) == 0 {
+		add(m.styles.muted.Render("Querying leafref targets..."), hudHit{})
+		return rows
+	}
+	if m.genericErr != nil && len(m.genericItems) == 0 {
+		add(m.styles.badgeReject.Render("Fetch error: "+truncatePlain(m.genericErr.Error(), max(6, w-13))), hudHit{})
+		return rows
+	}
+
+	items := m.visibleGenericCandidates()
+	if len(items) == 0 {
+		add(m.styles.muted.Render("No matching targets found."), hudHit{})
+		return rows
+	}
+
+	add(m.styles.muted.Render(truncatePlain(fmt.Sprintf("%d targets • Alt+1..9 / Click to insert", len(items)), w)), hudHit{})
+
+	sel := clampIndex(m.selectedIdx, len(items))
+	for i, c := range items {
+		isSel := i == sel && m.focus == FocusHUD
+		keyPrefix := "    "
+		if i < 9 {
+			keyPrefix = fmt.Sprintf("[%d] ", i+1)
+		}
+		tagStr := ""
+		if c.Tag != "" {
+			tagStr = "[" + truncatePlain(c.Tag, 12) + "]"
+		}
+		valW := max(8, w-4-len(tagStr)-1)
+		hit := hudHit{
+			kind:  hudHitInsertValue,
+			value: c.Value,
+			index: i,
+		}
+		if isSel {
+			plain := keyPrefix + padPlainRight(c.Value, valW)
+			if tagStr != "" {
+				plain += " " + tagStr
+			}
+			add(m.styles.rowSelected.Render(padPlainRight(plain, w)), hit)
+		} else {
+			line := m.styles.quickKeyBadge.Render(keyPrefix) + m.styles.valueText.Render(padPlainRight(c.Value, valW))
+			if tagStr != "" {
+				ts := m.styles.badgeNeutral
+				if strings.EqualFold(c.Tag, "free") || strings.EqualFold(c.Tag, "up") {
+					ts = m.styles.badgeFree
+				} else if strings.HasPrefix(strings.ToLower(c.Tag), "bound") {
+					ts = m.styles.badgeBound
+				}
+				line += " " + ts.Render(tagStr)
+			}
+			add(line, hit)
+		}
+		if c.Summary != "" {
+			add("    "+m.styles.muted.Render(truncatePlain(c.Summary, max(6, w-4))), hit)
+		}
+	}
+
+	return rows
+}
+
+// buildOverviewRows renders the Context Overview fallback: current YANG container description,
+// clickable child containers/lists/leaves, and a compact status card.
+func (m *Model) buildOverviewRows(w int) []hudRenderedRow {
+	var rows []hudRenderedRow
+	add := func(text string, hit hudHit) {
+		rows = append(rows, hudRenderedRow{text: text, hit: hit})
+	}
+
+	add(m.styles.sectionTitle.Render("CONTEXT OVERVIEW"), hudHit{})
+
+	pathLabel := m.resolved.SchemaPath
+	if pathLabel == "" {
+		pathLabel = "/"
+	}
+	for _, wl := range wrapText(pathLabel, w) {
+		add(m.styles.pathText.Render(wl), hudHit{})
+	}
+
+	if m.resolved.Node != nil {
+		node := m.resolved.Node
+		badges := m.formatNodeBadges(node)
+		if badges != "" {
+			add(badges, hudHit{})
+		}
+		if node.Description != "" {
+			add("", hudHit{})
+			for _, wl := range wrapText(node.Description, w) {
+				add(m.styles.body.Render(wl), hudHit{})
+			}
+		}
+	} else {
+		add(m.styles.muted.Render("Navigate SR Linux CLI or click any line to X-Ray."), hudHit{})
+	}
+
+	// Child YANG nodes.
+	children := m.visibleOverviewChildren()
+	if len(children) > 0 {
+		add("", hudHit{})
+		add(m.styles.subtleRule.Render(strings.Repeat("─", w)), hudHit{})
+		add(m.styles.sectionTitle.Render(fmt.Sprintf("CHILDREN (%d) • Click/Enter X-Ray", len(children))), hudHit{})
+
+		sel := clampIndex(m.selectedIdx, len(children))
+		for i, ch := range children {
+			icon := kindIcon(ch.Kind)
+			badge := "RW"
+			badgeStyle := m.styles.badgeConfig
+			if !ch.Config {
+				badge = "RO"
+				badgeStyle = m.styles.badgeState
+			}
+			nameW := min(20, max(8, w-6))
+			descW := w - 2 - nameW - 4
+			hit := hudHit{
+				kind:       hudHitInspectSchema,
+				schemaPath: ch.Path,
+				index:      i,
+			}
+			if i == sel && m.focus == FocusHUD {
+				plain := icon + " " + padPlainRight(ch.Name, nameW) + " " + badge
+				if descW >= 6 && ch.Description != "" {
+					plain += " " + truncatePlain(firstSentence(ch.Description), descW)
+				}
+				add(m.styles.rowSelected.Render(padPlainRight(plain, w)), hit)
+			} else {
+				line := m.styles.accentLink.Render(icon) + " " +
+					m.styles.valueText.Render(padPlainRight(ch.Name, nameW)) + " " +
+					badgeStyle.Render(badge)
+				if descW >= 6 && ch.Description != "" {
+					line += " " + m.styles.muted.Render(truncatePlain(firstSentence(ch.Description), descW))
+				}
+				add(line, hit)
+			}
+		}
+	}
+
+	// Quick status card.
+	add("", hudHit{})
+	add(m.styles.subtleRule.Render(strings.Repeat("─", w)), hudHit{})
+	add(m.styles.sectionTitle.Render("SESSION STATUS"), hudHit{})
+
+	ds := emptyFallback(m.cliCtx.Datastore, "detecting")
+	if m.cliCtx.CandidateMode != "" {
+		ds += " (" + m.cliCtx.CandidateMode + ")"
+	}
+	if m.cliCtx.Dirty {
+		ds = "* " + ds + " [uncommitted]"
+	}
+	add(m.styles.keyLabel.Render("Datastore: ")+m.styles.valueText.Render(truncatePlain(ds, max(6, w-11))), hudHit{})
+
+	if m.cliCtx.Hostname != "" {
+		add(m.styles.keyLabel.Render("Node:      ")+m.styles.valueText.Render(truncatePlain(m.cliCtx.Hostname, max(6, w-11))), hudHit{})
+	}
+
+	backendStr := "YANG-only (offline)"
+	backendStyle := m.styles.badgeWarn
+	if m.dataConnected() {
+		backendStr = m.cfg.Data.BackendName()
+		backendStyle = m.styles.badgeConfig
+	} else if m.cfg.Data != nil && m.cfg.Data.BackendName() != "" {
+		backendStr = m.cfg.Data.BackendName()
+	}
+	add(m.styles.keyLabel.Render("Backend:   ")+backendStyle.Render(truncatePlain(backendStr, max(6, w-11))), hudHit{})
+	if m.cfg.Version != "" {
+		add(m.styles.keyLabel.Render("Version:   ")+m.styles.muted.Render(truncatePlain(m.cfg.Version, max(6, w-11))), hudHit{})
+	}
+
+	if m.cfg.Schema != nil {
+		st := m.cfg.Schema.Stats()
+		add(m.styles.keyLabel.Render("YANG:      ")+m.styles.muted.Render(
+			truncatePlain(fmt.Sprintf("%d nodes (%d leafrefs)", st.TotalNodes, st.LeafRefs), max(6, w-11)),
+		), hudHit{})
+	} else {
+		add(m.styles.keyLabel.Render("YANG:      ")+m.styles.badgeWarn.Render("schema not loaded"), hudHit{})
+	}
+
+	add("", hudHit{})
+	add(m.styles.muted.Render(truncatePlain("Keys: F2 HUD • Ctrl+] Focus • F3 Mouse • F5 Refresh", w)), hudHit{})
+
+	return rows
+}
+
+// buildXRayRows renders the YANG X-Ray inspector for a clicked CLI line or schema node.
+func (m *Model) buildXRayRows(w int) []hudRenderedRow {
+	var rows []hudRenderedRow
+	add := func(text string, hit hudHit) {
+		rows = append(rows, hudRenderedRow{text: text, hit: hit})
+	}
+
+	add(m.styles.sectionTitle.Render("YANG X-RAY INSPECTOR"), hudHit{})
+
+	if m.xrayTarget == nil && m.xrayNode == nil {
+		add(m.styles.subtleRule.Render(strings.Repeat("─", w)), hudHit{})
+		add(m.styles.muted.Render("Click any line in the sr_cli pane"), hudHit{})
+		add(m.styles.muted.Render("(info, info flat, show, or prompt)"), hudHit{})
+		add(m.styles.muted.Render("to inspect its YANG schema & live state."), hudHit{})
+		return rows
+	}
+
+	schemaPath := "/"
+	if m.xrayNode != nil && m.xrayNode.Path != "" {
+		schemaPath = m.xrayNode.Path
+	} else if m.xrayTarget != nil && m.xrayTarget.SchemaPath != "" {
+		schemaPath = m.xrayTarget.SchemaPath
+	}
+	for _, wl := range wrapText(schemaPath, w) {
+		add(m.styles.pathText.Render(wl), hudHit{})
+	}
+
+	// Module + Config/State + Mandatory + Presence badges.
+	if m.xrayNode != nil {
+		if m.xrayNode.Module != "" {
+			add(m.styles.keyLabel.Render("Module: ")+m.styles.muted.Render(truncatePlain(m.xrayNode.Module, max(6, w-8))), hudHit{})
+		}
+		if badges := m.formatNodeBadges(m.xrayNode); badges != "" {
+			add(badges, hudHit{})
+		}
+	} else if m.xrayTarget != nil && m.xrayTarget.Source != "" {
+		add(formatBadge(m.styles.badgeNeutral, string(m.xrayTarget.Source)), hudHit{})
+	}
+
+	// Copyable gNMI path action row.
+	gnmiPath := buildGNMIPathForTarget(m.xrayTarget, m.xrayNode, m.cfg.Schema)
+	add("", hudHit{})
+	copyLabel := "[c] Copy gNMI path"
+	if m.clipboardMsg != "" {
+		copyLabel = "✓ " + m.clipboardMsg
+	}
+	copyHit := hudHit{kind: hudHitCopyGNMI, value: gnmiPath}
+	add(m.styles.accentLink.Render(copyLabel), copyHit)
+	for _, wl := range wrapText(gnmiPath, w) {
+		add(m.styles.codeText.Render(wl), copyHit)
+	}
+
+	// Clicked value & live operational/running state value.
+	if m.xrayTarget != nil && m.xrayTarget.ReferencedValue != "" {
+		add(m.styles.keyLabel.Render("Clicked value: ")+m.styles.valueText.Render(truncatePlain(m.xrayTarget.ReferencedValue, max(6, w-15))), hudHit{})
+	}
+	if m.xrayStateLoading {
+		add(m.styles.keyLabel.Render("Live state:    ")+m.styles.muted.Render("fetching..."), hudHit{})
+	} else if m.xrayStateValue != "" {
+		for idx, wl := range wrapText(m.xrayStateValue, max(6, w-15)) {
+			lbl := "Live state:    "
+			if idx > 0 {
+				lbl = "               "
+			}
+			add(m.styles.keyLabel.Render(lbl)+m.styles.badgeConfig.Render(wl), hudHit{})
+		}
+	} else if m.xrayStateErr != nil && m.dataConnected() {
+		add(m.styles.keyLabel.Render("Live state:    ")+m.styles.muted.Render(truncatePlain("n/a ("+m.xrayStateErr.Error()+")", max(6, w-15))), hudHit{})
+	} else if !m.dataConnected() {
+		add(m.styles.keyLabel.Render("Live state:    ")+m.styles.badgeWarn.Render("YANG-only"), hudHit{})
+	}
+
+	// YANG Description.
+	if m.xrayNode != nil && m.xrayNode.Description != "" {
+		add("", hudHit{})
+		add(m.styles.subtleRule.Render(strings.Repeat("─", w)), hudHit{})
+		add(m.styles.sectionTitle.Render("DESCRIPTION"), hudHit{})
+		for _, wl := range wrapText(m.xrayNode.Description, w) {
+			add(m.styles.body.Render(wl), hudHit{})
+		}
+	}
+
+	// Schema Type & Constraints block.
+	if m.xrayNode != nil {
+		n := m.xrayNode
+		add("", hudHit{})
+		add(m.styles.subtleRule.Render(strings.Repeat("─", w)), hudHit{})
+		add(m.styles.sectionTitle.Render("SCHEMA METADATA"), hudHit{})
+		addKV := func(k, v string) {
+			if v == "" {
+				return
+			}
+			for idx, wl := range wrapText(v, max(6, w-10)) {
+				lbl := padPlainRight(k+":", 10)
+				if idx > 0 {
+					lbl = strings.Repeat(" ", 10)
+				}
+				add(m.styles.keyLabel.Render(lbl)+m.styles.valueText.Render(wl), hudHit{})
+			}
+		}
+		addKV("Kind", string(n.Kind))
+		addKV("Type", n.DataType)
+		if len(n.Enums) > 0 {
+			addKV("Enums", strings.Join(n.Enums, " | "))
+		}
+		addKV("Range", n.Range)
+		if len(n.Patterns) > 0 {
+			addKV("Pattern", strings.Join(n.Patterns, "; "))
+		}
+		addKV("Default", n.Default)
+		addKV("Units", n.Units)
+		if len(n.Keys) > 0 {
+			addKV("Keys", strings.Join(n.Keys, ", "))
+		}
+		if len(n.Must) > 0 {
+			addKV("Must", strings.Join(n.Must, "; "))
+		}
+		if len(n.When) > 0 {
+			addKV("When", strings.Join(n.When, "; "))
+		}
+
+		// Clickable LeafRef link.
+		if n.LeafRefTarget != "" {
+			add("", hudHit{})
+			lrTarget := model.NormalizePath(n.LeafRefTarget)
+			lrHit := hudHit{kind: hudHitInspectSchema, schemaPath: lrTarget}
+			add(m.styles.keyLabel.Render("LeafRef → ")+m.styles.accentLink.Render(truncatePlain(lrTarget, max(6, w-10))), lrHit)
+		}
+	}
+
+	// Referenced object live preview (e.g. clicked `import-policy [ IMPORT-SPINE ]`).
+	if m.xrayPolicyLoading {
+		add("", hudHit{})
+		add(m.styles.subtleRule.Render(strings.Repeat("─", w)), hudHit{})
+		add(m.styles.muted.Render("Loading referenced routing policy..."), hudHit{})
+	} else if m.xrayPolicy != nil {
+		add("", hudHit{})
+		add(m.styles.subtleRule.Render(strings.Repeat("─", w)), hudHit{})
+		rows = append(rows, m.buildPolicyPreviewRows(m.xrayPolicy, w)...)
+	} else if m.xrayPrefixSet != nil {
+		add("", hudHit{})
+		add(m.styles.subtleRule.Render(strings.Repeat("─", w)), hudHit{})
+		add(m.styles.sectionTitle.Render("PREFIX-SET: "+truncatePlain(m.xrayPrefixSet.Name, max(6, w-12))), hudHit{})
+		for _, entry := range m.xrayPrefixSet.Prefixes {
+			cidr := entry.IPPrefix
+			if entry.MaskLengthRange != "" {
+				cidr += " (" + entry.MaskLengthRange + ")"
+			}
+			add(m.styles.muted.Render("  • ")+m.styles.codeText.Render(truncatePlain(cidr, max(6, w-4))), hudHit{})
+		}
+	} else if m.xrayTarget != nil && m.xrayTarget.ReferencedValue != "" && m.xrayNode != nil && isInterfaceLeafRef(m.xrayNode.LeafRefTarget) {
+		if sub := m.findSubinterfaceByName(m.xrayTarget.ReferencedValue); sub != nil {
+			add("", hudHit{})
+			add(m.styles.subtleRule.Render(strings.Repeat("─", w)), hudHit{})
+			add(m.styles.sectionTitle.Render("REFERENCED INTERFACE"), hudHit{})
+			add(m.styles.valueText.Render(sub.Name)+" "+m.styles.muted.Render(fmt.Sprintf("(%s/%s)", sub.AdminState, sub.OperState)), hudHit{})
+			if sub.Description != "" {
+				add(m.styles.body.Render(truncatePlain(sub.Description, w)), hudHit{})
+			}
+			if len(sub.IPv4Addrs) > 0 {
+				add(m.styles.keyLabel.Render("IPv4: ")+m.styles.codeText.Render(strings.Join(sub.IPv4Addrs, ", ")), hudHit{})
+			}
+			if len(sub.IPv6Addrs) > 0 {
+				add(m.styles.keyLabel.Render("IPv6: ")+m.styles.codeText.Render(strings.Join(sub.IPv6Addrs, ", ")), hudHit{})
+			}
+		}
+	}
+
+	return rows
+}
+
+func (m *Model) formatNodeBadges(n *model.SchemaNode) string {
+	if n == nil {
+		return ""
+	}
+	var parts []string
+	if n.Config {
+		parts = append(parts, formatBadge(m.styles.badgeConfig, "RW Config"))
+	} else {
+		parts = append(parts, formatBadge(m.styles.badgeState, "RO State"))
+	}
+	if n.Kind != "" {
+		parts = append(parts, formatBadge(m.styles.badgeNeutral, string(n.Kind)))
+	}
+	if n.Mandatory {
+		parts = append(parts, formatBadge(m.styles.badgeWarn, "Mandatory"))
+	}
+	if n.Presence != "" {
+		parts = append(parts, formatBadge(m.styles.badgeNeutral, "Presence"))
+	}
+	if n.LeafRefTarget != "" {
+		parts = append(parts, formatBadge(m.styles.badgeFree, "LeafRef"))
+	}
+	return strings.Join(parts, " ")
+}
+
+// renderFooter renders the compact 1-line status bar across the full terminal width.
+func (m *Model) renderFooter(width int) string {
+	if width <= 0 {
+		return ""
+	}
+
+	brand := m.styles.footerBrand.Render(" srl-hud ")
+
+	// Datastore / dirty badge.
+	dsPlain := "running"
+	dsStyle := m.styles.footerRunning
+	switch m.cliCtx.Datastore {
+	case model.DatastoreCandidate:
+		if m.cliCtx.Dirty {
+			dsPlain = "* candidate"
+			dsStyle = m.styles.footerDirty
+		} else {
+			dsPlain = "candidate"
+			dsStyle = m.styles.footerCandidate
+		}
+	case model.DatastoreRunning:
+		dsPlain = "running"
+		dsStyle = m.styles.footerRunning
+	default:
+		if m.cliCtx.Mode == model.CLIModeBash {
+			dsPlain = "bash"
+			dsStyle = m.styles.footerHints
+		} else if m.cliCtx.Mode == model.CLIModePager {
+			dsPlain = "pager"
+			dsStyle = m.styles.footerWarn
+		}
+	}
+	dsPart := dsStyle.Render(" " + dsPlain + " ")
+
+	// Backend status.
+	var backendPart string
+	if m.dataConnected() {
+		backendPart = m.styles.footerOK.Render(" gNMI ✓ ")
+	} else {
+		backendPart = m.styles.footerWarn.Render(" YANG-only ")
+	}
+
+	// Transient clipboard or scrollback status.
+	statusExtra := ""
+	if m.clipboardMsg != "" {
+		statusExtra = m.styles.footerOK.Render(" ✓ " + m.clipboardMsg + " ")
+	} else if m.leftScrollOffset > 0 {
+		statusExtra = m.styles.footerWarn.Render(fmt.Sprintf(" ↑%d ", m.leftScrollOffset))
+	}
+
+	// Right-side hints (adaptively shortened for narrow terminals).
+	mouseTag := "F3 Mouse"
+	if !m.mouseEnabled {
+		mouseTag = "F3 Mouse:OFF"
+	}
+	hintsPlain := " F2 HUD • " + mouseTag + " • Click Inspect "
+	if width < 96 {
+		hintsPlain = " F2 HUD • " + mouseTag + " "
+	}
+	if width < 72 {
+		hintsPlain = " F2 HUD "
+	}
+	hintsPart := m.styles.footerHints.Render(hintsPlain)
+
+	sep := m.styles.footerHints.Render("│")
+
+	fixedW := lipgloss.Width(brand) + lipgloss.Width(sep) + lipgloss.Width(dsPart) +
+		lipgloss.Width(sep) + lipgloss.Width(backendPart) + lipgloss.Width(statusExtra) +
+		lipgloss.Width(hintsPart) + 2
+
+	// Breadcrumb path takes remaining space in the center.
+	crumb := "/"
+	if len(m.cliCtx.ActivePath) > 0 {
+		crumb = "/" + strings.Join(m.cliCtx.ActivePath, "/")
+	} else if len(m.cliCtx.PromptPath) > 0 {
+		crumb = "/" + strings.Join(m.cliCtx.PromptPath, "/")
+	}
+
+	availCrumb := width - fixedW
+	var crumbPart string
+	if availCrumb >= 6 {
+		crumbStr := truncatePathLeft(crumb, availCrumb-2)
+		crumbPart = sep + m.styles.footerPath.Render(" "+crumbStr+" ")
+	}
+
+	leftSide := brand + sep + dsPart + crumbPart
+	rightSide := statusExtra + backendPart + sep + hintsPart
+
+	gap := width - lipgloss.Width(leftSide) - lipgloss.Width(rightSide)
+	if gap < 0 {
+		return fitStyledLine(leftSide+rightSide, width)
+	}
+	fill := m.styles.footerBg.Render(strings.Repeat(" ", gap))
+	return fitStyledLine(leftSide+fill+rightSide, width)
+}
+
+func truncatePathLeft(path string, maxW int) string {
+	if maxW <= 0 {
+		return ""
+	}
+	if len(path) <= maxW {
+		return path
+	}
+	if maxW <= 2 {
+		return truncatePlain(path, maxW)
+	}
+	return "…" + path[len(path)-(maxW-1):]
+}
+
+func kindIcon(k model.NodeKind) string {
+	switch k {
+	case model.NodeKindContainer:
+		return "▸"
+	case model.NodeKindList:
+		return "≡"
+	case model.NodeKindLeaf, model.NodeKindLeafList:
+		return "•"
+	default:
+		return "·"
+	}
+}
+
+func firstSentence(s string) string {
+	s = strings.TrimSpace(strings.ReplaceAll(s, "\n", " "))
+	if idx := strings.Index(s, ". "); idx > 0 {
+		return s[:idx+1]
+	}
+	return s
+}
+
+func emptyFallback(s, fallback string) string {
+	if strings.TrimSpace(s) == "" {
+		return fallback
+	}
+	return s
+}
+
+func clampIndex(idx, n int) int {
+	if n <= 0 {
+		return 0
+	}
+	if idx < 0 {
+		return 0
+	}
+	if idx >= n {
+		return n - 1
+	}
+	return idx
+}
