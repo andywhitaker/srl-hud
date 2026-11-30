@@ -1,6 +1,9 @@
 package model
 
-import "context"
+import (
+	"context"
+	"time"
+)
 
 // InterfaceInfo summarizes a top-level SR Linux interface and its subinterfaces.
 type InterfaceInfo struct {
@@ -98,6 +101,81 @@ type LeafRefCandidate struct {
 	PreviewLines []string // SR Linux-style indented config preview lines for the candidate object
 }
 
+// WatchKind identifies the type of live gNMI Subscribe stream target.
+type WatchKind string
+
+const (
+	WatchInterface WatchKind = "interface"
+	WatchBGP       WatchKind = "bgp"
+)
+
+// WatchTarget identifies an SR Linux object or subtree to watch in realtime via gNMI Subscribe.
+type WatchTarget struct {
+	Kind            WatchKind
+	InterfaceName   string // e.g. "ethernet-1/1" (base interface name without .subif)
+	NetworkInstance string // e.g. "default", "vrf-cust"
+}
+
+// LLDPNeighbor summarizes one live LLDP neighbor learned on an interface.
+type LLDPNeighbor struct {
+	SystemName      string
+	PortID          string
+	PortDescription string
+	MgmtAddress     string
+}
+
+// LiveInterfaceState holds realtime operational state, statistics, computed traffic rates,
+// and LLDP neighbors for a watched SR Linux interface.
+type LiveInterfaceState struct {
+	Name          string
+	AdminState    string
+	OperState     string
+	Description   string
+	Speed         string
+	MTU           int
+	InOctets      uint64
+	OutOctets     uint64
+	InBps         float64 // computed rate from counter deltas
+	OutBps        float64
+	InErrors      uint64
+	OutErrors     uint64
+	InDiscards    uint64
+	OutDiscards   uint64
+	LLDPNeighbors []LLDPNeighbor
+	UpdatedAt     time.Time
+}
+
+// LiveBGPNeighbor summarizes one live BGP neighbor under a network-instance.
+type LiveBGPNeighbor struct {
+	PeerAddress     string
+	PeerAS          uint32
+	PeerGroup       string
+	SessionState    string
+	LastEstablished string
+	ReceivedRoutes  uint64
+	ActiveRoutes    uint64
+	SentRoutes      uint64
+	Description     string
+}
+
+// LiveBGPState holds realtime BGP global attributes and neighbor table for a network-instance.
+type LiveBGPState struct {
+	NetworkInstance  string
+	RouterID         string
+	AutonomousSystem uint32
+	Neighbors        []LiveBGPNeighbor
+	UpdatedAt        time.Time
+}
+
+// LiveUpdate carries a snapshot update (or stream error) pushed by DataProvider.Watch.
+type LiveUpdate struct {
+	Target    WatchTarget
+	Interface *LiveInterfaceState
+	BGP       *LiveBGPState
+	Synced    bool
+	Err       error
+}
+
 // DataProvider abstracts live SR Linux config/state queries (e.g. gNMI Unix socket,
 // mgmt_server fallback, or mock/test providers).
 type DataProvider interface {
@@ -135,6 +213,10 @@ type DataProvider interface {
 	// GetStateValue queries a single concrete path (e.g. "/interface[name=ethernet-1/1]/oper-state"
 	// or CLI concrete path) and returns its formatted value.
 	GetStateValue(ctx context.Context, concretePath string) (string, error)
+
+	// Watch starts a realtime gNMI Subscribe stream for the requested target and returns a
+	// channel of latest state snapshots. Canceling ctx closes the channel cleanly.
+	Watch(ctx context.Context, target WatchTarget) (<-chan LiveUpdate, error)
 
 	// Close releases underlying connections and resources.
 	Close() error

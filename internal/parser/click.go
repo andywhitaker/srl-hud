@@ -22,6 +22,12 @@ var (
 // viewport into a model.ClickedTarget containing the clicked word, reconstructed concrete
 // CLI path, normalized YANG schema path, extracted list key values, and referenced value(s).
 func ResolveClickedLine(lines []string, clickedRow int, clickedCol int, ctx model.CLIContext, schema model.SchemaIndex) model.ClickedTarget {
+	return ResolveClickedLineWithWidth(lines, clickedRow, clickedCol, 0, ctx, schema)
+}
+
+// ResolveClickedLineWithWidth is like ResolveClickedLine, but also accepts the terminal
+// pane width (in columns) when known for exact soft-wrapped prompt header reconstruction.
+func ResolveClickedLineWithWidth(lines []string, clickedRow int, clickedCol int, paneWidth int, ctx model.CLIContext, schema model.SchemaIndex) model.ClickedTarget {
 	target := model.ClickedTarget{
 		Source: model.ClickSourceUnknown,
 	}
@@ -39,13 +45,13 @@ func ResolveClickedLine(lines []string, clickedRow int, clickedCol int, ctx mode
 	}
 
 	// 1. Prompt header line: "--{ ... }--[ / ... ]--" (single-line or soft-wrapped).
-	if hdr, ok := parseWrappedSRLHeaderSpanning(lines, clickedRow); ok {
+	if hdr, ok := parseWrappedSRLHeaderSpanning(lines, clickedRow, paneWidth); ok {
 		return resolvePromptHeaderClick(rawLine, clickedCol, target.ClickedWord, hdr, schema)
 	}
 
 	// 2. Command prompt line: "A:leaf1# ..." or "A:root@leaf1# ..."
 	if _, _, _, rawCmd, ok := parseSRLCmdPrompt(rawLine); ok {
-		return resolvePromptCommandClick(lines, clickedRow, rawLine, target.ClickedWord, rawCmd, schema)
+		return resolvePromptCommandClick(lines, clickedRow, paneWidth, rawLine, target.ClickedWord, rawCmd, schema)
 	}
 
 	// 3. Flat info / set / delete lines: "set / ..." or "delete / ..."
@@ -54,7 +60,7 @@ func ResolveClickedLine(lines []string, clickedRow int, clickedCol int, ctx mode
 	}
 
 	// 4. Determine enclosing command above clickedRow to distinguish "show" output from "info" blocks.
-	encCmd, encHeader, foundEnc := findEnclosingCommand(lines, clickedRow-1)
+	encCmd, encHeader, foundEnc := findEnclosingCommand(lines, clickedRow-1, paneWidth)
 	if foundEnc && strings.HasPrefix(strings.TrimSpace(encCmd), "show") {
 		return resolveShowClick(rawLine, target.ClickedWord, encCmd, encHeader, schema)
 	}
@@ -63,7 +69,7 @@ func ResolveClickedLine(lines []string, clickedRow int, clickedCol int, ctx mode
 	}
 
 	// 5. Hierarchical braced "info" block output.
-	if resolved, ok := resolveInfoBlockClick(lines, clickedRow, rawLine, target.ClickedWord, ctx, encCmd, encHeader, foundEnc, schema); ok {
+	if resolved, ok := resolveInfoBlockClick(lines, clickedRow, paneWidth, rawLine, target.ClickedWord, ctx, encCmd, encHeader, foundEnc, schema); ok {
 		return resolved
 	}
 
@@ -114,13 +120,13 @@ func resolvePromptHeaderClick(rawLine string, clickedCol int, clickedWord string
 	return target
 }
 
-func resolvePromptCommandClick(lines []string, row int, rawLine, clickedWord, rawCmd string, schema model.SchemaIndex) model.ClickedTarget {
+func resolvePromptCommandClick(lines []string, row int, paneWidth int, rawLine, clickedWord, rawCmd string, schema model.SchemaIndex) model.ClickedTarget {
 	target := model.ClickedTarget{
 		RawLine:     rawLine,
 		ClickedWord: clickedWord,
 		Source:      model.ClickSourcePrompt,
 	}
-	parsed := ParsePromptAndLine(lines, row)
+	parsed := ParsePromptAndLineWithWidth(lines, row, paneWidth)
 	norm := NormalizeSegmentsToSchema(parsed.ActivePath, schema)
 	applyNormalized(&target, norm, clickedWord)
 	return target
@@ -165,6 +171,7 @@ func resolveInfoFlatClick(rawLine, clickedWord string, schema model.SchemaIndex)
 func resolveInfoBlockClick(
 	lines []string,
 	clickedRow int,
+	paneWidth int,
 	rawLine string,
 	clickedWord string,
 	ctx model.CLIContext,
@@ -206,7 +213,7 @@ func resolveInfoBlockClick(
 		if _, _, _, _, isCmd := parseSRLCmdPrompt(raw); isCmd {
 			break
 		}
-		if _, _, isHdr := parseWrappedSRLHeaderAt(lines, r); isHdr {
+		if _, _, isHdr := parseWrappedSRLHeaderAt(lines, r, paneWidth); isHdr {
 			break
 		}
 
@@ -522,14 +529,14 @@ func joinSchemaPath(base, leaf string) string {
 
 // findEnclosingCommand scans upward from startRow for the nearest "A:[user@]host# <cmd>" line
 // and its accompanying "--{ ... }--[ ... ]--" header (including soft-wrapped headers).
-func findEnclosingCommand(lines []string, startRow int) (cmd string, hdr srlHeaderInfo, ok bool) {
+func findEnclosingCommand(lines []string, startRow int, paneWidth int) (cmd string, hdr srlHeaderInfo, ok bool) {
 	for r := startRow; r >= 0; r-- {
 		raw := StripANSI(lines[r])
 		if _, _, _, rawCmd, match := parseSRLCmdPrompt(raw); match {
-			h, _ := findHeaderDirectlyAbove(lines, r)
+			h, _ := findHeaderDirectlyAbove(lines, r, paneWidth)
 			return rawCmd, h, true
 		}
-		if h, _, match := parseWrappedSRLHeaderAt(lines, r); match {
+		if h, _, match := parseWrappedSRLHeaderAt(lines, r, paneWidth); match {
 			return "", h, true
 		}
 	}
@@ -538,13 +545,13 @@ func findEnclosingCommand(lines []string, startRow int) (cmd string, hdr srlHead
 
 // parseWrappedSRLHeaderSpanning checks whether clickedRow belongs to a single-line or
 // soft-wrapped multi-line "--{ ... }--[ ... ]--" header.
-func parseWrappedSRLHeaderSpanning(lines []string, clickedRow int) (srlHeaderInfo, bool) {
-	if hdr, _, ok := parseWrappedSRLHeaderAt(lines, clickedRow); ok {
+func parseWrappedSRLHeaderSpanning(lines []string, clickedRow int, paneWidth int) (srlHeaderInfo, bool) {
+	if hdr, _, ok := parseWrappedSRLHeaderAt(lines, clickedRow, paneWidth); ok {
 		return hdr, true
 	}
 	// Check if clickedRow is an earlier line of a header ending within the next 3 rows.
 	for endRow := clickedRow + 1; endRow < len(lines) && endRow <= clickedRow+3; endRow++ {
-		if hdr, startRow, ok := parseWrappedSRLHeaderAt(lines, endRow); ok && startRow <= clickedRow {
+		if hdr, startRow, ok := parseWrappedSRLHeaderAt(lines, endRow, paneWidth); ok && startRow <= clickedRow {
 			return hdr, true
 		}
 	}

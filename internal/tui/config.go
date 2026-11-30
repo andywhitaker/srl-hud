@@ -25,6 +25,14 @@ type Config struct {
 	// Data provides live SR Linux config/state queries. May be nil (YANG-only mode).
 	Data model.DataProvider
 
+	// ConnectFunc establishes an authenticated gNMI DataProvider using in-memory credentials
+	// submitted via the F4 login modal. May be nil if interactive auth is unavailable.
+	ConnectFunc func(username, password string) (model.DataProvider, error)
+
+	// DefaultUsername optionally pre-fills the username field in the F4 login modal
+	// (e.g. from --user, SRL_HUD_USER, or GNMI_USER). Passwords are never pre-filled.
+	DefaultUsername string
+
 	// InitialHUDOpen controls whether the right contextual HUD starts expanded.
 	InitialHUDOpen bool
 
@@ -99,8 +107,48 @@ type Layout struct {
 }
 
 // computeLayout calculates exact pane dimensions for the left PTY, optional divider,
-// optional right HUD panel, and 1-line footer bar.
+// optional right HUD panel, and 1-line footer bar using the default 38% HUD width.
 func computeLayout(totalW, totalH int, hudOpen bool) Layout {
+	return computeLayoutWithOverride(totalW, totalH, hudOpen, 0)
+}
+
+const (
+	minOverrideHUDW  = 32
+	minOverrideLeftW = 40
+)
+
+// clampHUDWidthOverride clamps a user-requested HUD width override so that
+// hudW >= 32 and leftW >= 40 whenever the terminal is wide enough to satisfy both.
+func clampHUDWidthOverride(totalW, desired int) int {
+	const dividerW = 1
+	maxHUD := totalW - dividerW - minOverrideLeftW
+	if maxHUD < minOverrideHUDW {
+		// Narrow terminal: fall back to safe minimum bounds.
+		minLeft := 20
+		maxNarrow := totalW - dividerW - minLeft
+		if maxNarrow < 28 {
+			return max(16, maxNarrow)
+		}
+		if desired < 28 {
+			return 28
+		}
+		if desired > maxNarrow {
+			return maxNarrow
+		}
+		return desired
+	}
+	if desired < minOverrideHUDW {
+		return minOverrideHUDW
+	}
+	if desired > maxHUD {
+		return maxHUD
+	}
+	return desired
+}
+
+// computeLayoutWithOverride calculates exact pane dimensions, honoring an optional
+// user-resized HUD width override (hudWidthOverride > 0) clamped to safe bounds.
+func computeLayoutWithOverride(totalW, totalH int, hudOpen bool, hudWidthOverride int) Layout {
 	if totalW < 1 {
 		totalW = 80
 	}
@@ -135,12 +183,17 @@ func computeLayout(totalW, totalH int, hudOpen bool) Layout {
 	}
 
 	dividerW := 1
-	rightW := (totalW * 38) / 100
-	if rightW < minRightW {
-		rightW = minRightW
-	}
-	if rightW > maxRightW {
-		rightW = maxRightW
+	var rightW int
+	if hudWidthOverride > 0 {
+		rightW = clampHUDWidthOverride(totalW, hudWidthOverride)
+	} else {
+		rightW = (totalW * 38) / 100
+		if rightW < minRightW {
+			rightW = minRightW
+		}
+		if rightW > maxRightW {
+			rightW = maxRightW
+		}
 	}
 	leftW := totalW - dividerW - rightW
 	if leftW < minLeftW {

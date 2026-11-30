@@ -78,6 +78,12 @@ func (n *NoopProvider) GetStateValue(_ context.Context, _ string) (string, error
 	return "", fmt.Errorf("datastore unavailable: %s", n.Reason())
 }
 
+func (n *NoopProvider) Watch(_ context.Context, _ model.WatchTarget) (<-chan model.LiveUpdate, error) {
+	ch := make(chan model.LiveUpdate)
+	close(ch)
+	return ch, nil
+}
+
 func (n *NoopProvider) Close() error {
 	return nil
 }

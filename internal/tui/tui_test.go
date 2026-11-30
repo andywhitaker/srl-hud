@@ -232,6 +232,8 @@ type mockDataProvider struct {
 	lastLeafRefTarget string
 	lastScopeKeys     map[string]string
 	previewCalls      []string
+	watchFn           func(ctx context.Context, target model.WatchTarget) (<-chan model.LiveUpdate, error)
+	closed            bool
 }
 
 func newMockDataProvider() *mockDataProvider {
@@ -501,7 +503,24 @@ func (d *mockDataProvider) GetStateValue(ctx context.Context, concretePath strin
 	return "", fmt.Errorf("no state at %s", concretePath)
 }
 
-func (d *mockDataProvider) Close() error { return nil }
+func (d *mockDataProvider) Watch(ctx context.Context, target model.WatchTarget) (<-chan model.LiveUpdate, error) {
+	d.mu.Lock()
+	fn := d.watchFn
+	d.mu.Unlock()
+	if fn != nil {
+		return fn(ctx, target)
+	}
+	ch := make(chan model.LiveUpdate)
+	close(ch)
+	return ch, nil
+}
+
+func (d *mockDataProvider) Close() error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.closed = true
+	return nil
+}
 
 // runCmd executes a tea.Cmd synchronously (unwrapping tea.BatchMsg recursively) and feeds
 // resulting messages back into m.Update for deterministic unit tests.
@@ -1293,5 +1312,589 @@ func TestXRayGenericLeafRefObjectPreview(t *testing.T) {
 		if !strings.Contains(view2, want) {
 			t.Errorf("X-Ray view for tls-profile clab-profile missing %q:\n%s", want, view2)
 		}
+	}
+}
+
+func TestRealtimeWatchInterfaceAndBGPLifecycle(t *testing.T) {
+	type watchCall struct {
+		target model.WatchTarget
+		ctx    context.Context
+		ch     chan model.LiveUpdate
+	}
+
+	var mu sync.Mutex
+	var calls []*watchCall
+
+	dp := newMockDataProvider()
+	dp.watchFn = func(ctx context.Context, target model.WatchTarget) (<-chan model.LiveUpdate, error) {
+		ch := make(chan model.LiveUpdate, 4)
+		mu.Lock()
+		calls = append(calls, &watchCall{target: target, ctx: ctx, ch: ch})
+		mu.Unlock()
+		return ch, nil
+	}
+
+	m, err := NewModel(Config{
+		Schema:         newMockSchema(),
+		Data:           dp,
+		InitialHUDOpen: true,
+		ColorMode:      "256",
+	})
+	if err != nil {
+		t.Fatalf("NewModel: %v", err)
+	}
+	m.Update(tea.WindowSizeMsg{Width: 140, Height: 40})
+
+	// 1. Enter interface context with subinterface suffix -> strips .0 and starts WatchInterface("ethernet-1/1").
+	m.FeedVTOutput([]byte(
+		"--{ running }--[ interface ethernet-1/1.0 ]--\r\n" +
+			"A:admin@leaf1# ",
+	))
+	watchCmd := m.EvaluateContextNow()
+	if watchCmd == nil {
+		t.Fatalf("expected watch tea.Cmd to be returned for interface context")
+	}
+
+	mu.Lock()
+	if len(calls) != 1 {
+		mu.Unlock()
+		t.Fatalf("expected 1 Watch call, got %d", len(calls))
+	}
+	ifCall := calls[0]
+	mu.Unlock()
+
+	if ifCall.target != (model.WatchTarget{Kind: model.WatchInterface, InterfaceName: "ethernet-1/1"}) {
+		t.Fatalf("unexpected WatchTarget: %+v", ifCall.target)
+	}
+
+	// Push live interface snapshot and execute one step of watchCmd -> Update.
+	ifCall.ch <- model.LiveUpdate{
+		Target: ifCall.target,
+		Synced: true,
+		Interface: &model.LiveInterfaceState{
+			Name:        "ethernet-1/1",
+			AdminState:  "enable",
+			OperState:   "up",
+			Description: "Uplink to spine1",
+			Speed:       "25G",
+			MTU:         9232,
+			InBps:       1_200_000,
+			OutBps:      840_000,
+			InErrors:    2,
+			OutErrors:   0,
+			InDiscards:  1,
+			OutDiscards: 0,
+			LLDPNeighbors: []model.LLDPNeighbor{
+				{SystemName: "spine1", PortID: "ethernet-1/1", MgmtAddress: "10.255.0.10"},
+			},
+		},
+	}
+	msg := watchCmd()
+	_, nextCmd := m.Update(msg)
+	if nextCmd == nil {
+		t.Fatalf("expected chained waitForWatchUpdate cmd after live update")
+	}
+
+	view := parser.StripANSI(m.View())
+	for _, want := range []string{
+		"LIVE INTERFACE (ethernet-1/1)",
+		"● LIVE",
+		"● up",
+		"● enable",
+		"25G",
+		"9232",
+		"Uplink to spine1",
+		"Rx: 1.2 Mbps",
+		"Tx: 840 kbps",
+		"Err: 2/0",
+		"Disc: 1/0",
+		"spine1 : ethernet-1/1 (10.255.0.10)",
+	} {
+		if !strings.Contains(view, want) {
+			t.Errorf("LIVE INTERFACE view missing %q:\n%s", want, view)
+		}
+	}
+	// Verify live card appears ABOVE CHILDREN.
+	liveIdx := strings.Index(view, "LIVE INTERFACE (ethernet-1/1)")
+	childrenIdx := strings.Index(view, "CHILDREN")
+	if childrenIdx >= 0 && liveIdx > childrenIdx {
+		t.Errorf("expected LIVE INTERFACE card above CHILDREN (liveIdx=%d, childrenIdx=%d)", liveIdx, childrenIdx)
+	}
+
+	// 2. Switch to BGP context -> previous interface watch ctx MUST be canceled immediately, and WatchBGP("default") starts.
+	m.FeedVTOutput([]byte(
+		"\x1b[2J\x1b[H" +
+			"--{ running }--[ network-instance default protocols bgp ]--\r\n" +
+			"A:admin@leaf1# ",
+	))
+	bgpCmd := m.EvaluateContextNow()
+	if bgpCmd == nil {
+		t.Fatalf("expected watch tea.Cmd for BGP context")
+	}
+
+	select {
+	case <-ifCall.ctx.Done():
+	default:
+		t.Fatalf("expected previous interface watch context to be canceled immediately on target switch")
+	}
+
+	mu.Lock()
+	if len(calls) != 2 {
+		mu.Unlock()
+		t.Fatalf("expected 2 Watch calls, got %d", len(calls))
+	}
+	bgpCall := calls[1]
+	mu.Unlock()
+
+	if bgpCall.target != (model.WatchTarget{Kind: model.WatchBGP, NetworkInstance: "default"}) {
+		t.Fatalf("unexpected BGP WatchTarget: %+v", bgpCall.target)
+	}
+
+	bgpCall.ch <- model.LiveUpdate{
+		Target: bgpCall.target,
+		Synced: true,
+		BGP: &model.LiveBGPState{
+			NetworkInstance:  "default",
+			RouterID:         "10.255.0.1",
+			AutonomousSystem: 65001,
+			Neighbors: []model.LiveBGPNeighbor{
+				{PeerAddress: "10.0.1.0", PeerAS: 65000, SessionState: "established", ReceivedRoutes: 12, SentRoutes: 4},
+				{PeerAddress: "10.0.2.0", PeerAS: 65000, SessionState: "active", ReceivedRoutes: 0, SentRoutes: 0},
+				{PeerAddress: "10.0.3.0", PeerAS: 65002, SessionState: "idle", ReceivedRoutes: 0, SentRoutes: 0},
+			},
+		},
+	}
+	m.Update(bgpCmd())
+
+	bgpView := parser.StripANSI(m.View())
+	for _, want := range []string{
+		"LIVE BGP (default)",
+		"● LIVE",
+		"AS 65001 • Router-ID 10.255.0.1",
+		"● 10.0.1.0",
+		"AS65000",
+		"established",
+		"12/4",
+		"◯ 10.0.2.0",
+		"active",
+		"✕ 10.0.3.0",
+		"AS65002",
+		"idle",
+	} {
+		if !strings.Contains(bgpView, want) {
+			t.Errorf("LIVE BGP view missing %q:\n%s", want, bgpView)
+		}
+	}
+
+	// 3. Collapse HUD with F2 -> cancels BGP watch immediately!
+	m.Update(tea.KeyMsg{Type: tea.KeyF2})
+	if m.HUDOpen() {
+		t.Fatalf("expected HUD closed after F2")
+	}
+	select {
+	case <-bgpCall.ctx.Done():
+	default:
+		t.Fatalf("expected active BGP watch to be canceled immediately on F2 HUD collapse")
+	}
+	if m.LiveBGP() != nil || m.ActiveWatchTarget().Kind != "" {
+		t.Fatalf("expected live watch state cleared after F2 collapse")
+	}
+
+	// 4. Re-open HUD with F2 -> restarts WatchBGP("default"), then leave context -> cancels again!
+	m.Update(tea.KeyMsg{Type: tea.KeyF2})
+	mu.Lock()
+	if len(calls) != 3 {
+		mu.Unlock()
+		t.Fatalf("expected WatchBGP to restart after reopening HUD, got %d calls", len(calls))
+	}
+	restartedCall := calls[2]
+	mu.Unlock()
+
+	m.FeedVTOutput([]byte(
+		"\x1b[2J\x1b[H" +
+			"--{ running }--[ system ]--\r\n" +
+			"A:admin@leaf1# ",
+	))
+	m.EvaluateContextNow()
+	select {
+	case <-restartedCall.ctx.Done():
+	default:
+		t.Fatalf("expected active watch to be canceled immediately when leaving BGP context")
+	}
+}
+
+func TestF4LoginModalAuthFlow(t *testing.T) {
+	oldProvider := newMockDataProvider()
+	oldProvider.connected = false
+
+	newProvider := newMockDataProvider()
+	newProvider.connected = true
+	watchStarted := make(chan model.WatchTarget, 2)
+	newProvider.watchFn = func(ctx context.Context, target model.WatchTarget) (<-chan model.LiveUpdate, error) {
+		watchStarted <- target
+		ch := make(chan model.LiveUpdate)
+		close(ch)
+		return ch, nil
+	}
+
+	var attempts [][2]string
+	connectFn := func(user, pass string) (model.DataProvider, error) {
+		attempts = append(attempts, [2]string{user, pass})
+		if user == "admin" && pass == "test-secret-pw" {
+			return newProvider, nil
+		}
+		return nil, fmt.Errorf("authentication failed: Username or password is not valid")
+	}
+
+	m, err := NewModel(Config{
+		Schema:          newMockSchema(),
+		Data:            oldProvider,
+		ConnectFunc:     connectFn,
+		DefaultUsername: "admin",
+		InitialHUDOpen:  true,
+		ColorMode:       "256",
+	})
+	if err != nil {
+		t.Fatalf("NewModel: %v", err)
+	}
+	m.Update(tea.WindowSizeMsg{Width: 140, Height: 40})
+
+	var sent bytes.Buffer
+	m.SetInputWriter(func(b []byte) error {
+		sent.Write(b)
+		return nil
+	})
+
+	// Put CLI in interface context so post-login triggers WatchInterface automatically.
+	m.FeedVTOutput([]byte(
+		"--{ running }--[ interface ethernet-1/1 ]--\r\n" +
+			"A:admin@leaf1# ",
+	))
+	m.EvaluateContextNow()
+
+	// Footer initially shows YANG-only.
+	if !strings.Contains(parser.StripANSI(m.View()), "YANG-only") {
+		t.Fatalf("expected YANG-only in footer before login")
+	}
+
+	// Open modal via F4 -> username pre-filled ("admin"), password empty, activeField is password.
+	m.Update(tea.KeyMsg{Type: tea.KeyF4})
+	if !m.AuthModalOpen() {
+		t.Fatalf("expected F4 to open gNMI login modal")
+	}
+
+	// Type wrong password -> verify masked with '•', plaintext NEVER appears in View(), zero leak to PTY.
+	for _, r := range "wrongpass" {
+		m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{r}})
+	}
+	if sent.Len() != 0 {
+		t.Fatalf("auth modal leaked keystrokes to PTY: %q", sent.String())
+	}
+
+	modalView := parser.StripANSI(m.View())
+	if strings.Contains(modalView, "wrongpass") {
+		t.Fatalf("password must be masked and never rendered in plaintext:\n%s", modalView)
+	}
+	if !strings.Contains(modalView, "•••••••••") {
+		t.Fatalf("expected 9 masked password dots in modal:\n%s", modalView)
+	}
+	// Verify exact dimensions hold while modal is open.
+	for i, ln := range strings.Split(m.View(), "\n") {
+		if lipgloss.Width(ln) != 140 {
+			t.Fatalf("modal view line %d width=%d, want 140", i, lipgloss.Width(ln))
+		}
+	}
+
+	// Submit bad credentials -> modal stays open and shows red error.
+	_, cmd := m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	if cmd == nil {
+		t.Fatalf("expected async ConnectFunc cmd on Enter")
+	}
+	runCmd(m, cmd)
+
+	if !m.AuthModalOpen() {
+		t.Fatalf("expected modal to remain open after bad credentials")
+	}
+	errView := parser.StripANSI(m.View())
+	if !strings.Contains(errView, "authentication failed:") {
+		t.Fatalf("expected inline auth error in modal:\n%s", errView)
+	}
+
+	// Clear password with Ctrl+U, type valid password, submit.
+	m.Update(tea.KeyMsg{Type: tea.KeyCtrlU})
+	for _, r := range "test-secret-pw" {
+		m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{r}})
+	}
+	_, cmd2 := m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	runCmd(m, cmd2)
+
+	if m.AuthModalOpen() {
+		t.Fatalf("expected modal to close on successful auth")
+	}
+	if !m.dataConnected() {
+		t.Fatalf("expected connected DataProvider after successful F4 login")
+	}
+	oldProvider.mu.Lock()
+	wasClosed := oldProvider.closed
+	oldProvider.mu.Unlock()
+	if !wasClosed {
+		t.Fatalf("expected previous DataProvider to be closed cleanly on swap")
+	}
+	if !strings.Contains(parser.StripANSI(m.View()), "gNMI ✓") {
+		t.Fatalf("expected footer to update to 'gNMI ✓' after login")
+	}
+	select {
+	case tgt := <-watchStarted:
+		if tgt != (model.WatchTarget{Kind: model.WatchInterface, InterfaceName: "ethernet-1/1"}) {
+			t.Fatalf("unexpected post-login watch target: %+v", tgt)
+		}
+	default:
+		t.Fatalf("expected successful F4 login to trigger active Watch immediately")
+	}
+
+	// Verify clicking the footer 'gNMI ✓' segment also opens the login modal, and Esc closes it.
+	lay := m.Layout()
+	_ = m.View()
+	m.Update(tea.MouseMsg{
+		X:      m.footerAuthStartX + 1,
+		Y:      lay.BodyH,
+		Button: tea.MouseButtonLeft,
+		Action: tea.MouseActionPress,
+	})
+	if !m.AuthModalOpen() {
+		t.Fatalf("expected clicking footer auth status badge to open F4 login modal")
+	}
+	m.Update(tea.KeyMsg{Type: tea.KeyEsc})
+	if m.AuthModalOpen() {
+		t.Fatalf("expected Esc to close login modal")
+	}
+}
+
+func TestHUDDividerResizeKeyboardAndMouseDrag(t *testing.T) {
+	m, err := NewModel(Config{
+		Schema:         newMockSchema(),
+		Data:           newMockDataProvider(),
+		InitialHUDOpen: true,
+		ColorMode:      "256",
+	})
+	if err != nil {
+		t.Fatalf("NewModel: %v", err)
+	}
+	var resizes [][2]int
+	m.resizePTY = func(cols, rows int) error {
+		resizes = append(resizes, [2]int{cols, rows})
+		return nil
+	}
+
+	m.Update(tea.WindowSizeMsg{Width: 120, Height: 36})
+	startRightW := m.Layout().RightW
+	startLeftW := m.Layout().LeftW
+
+	// Alt+[ widens HUD by +4 cols (moves divider left).
+	m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'['}, Alt: true})
+	if m.Layout().RightW != startRightW+4 || m.Layout().LeftW != startLeftW-4 {
+		t.Fatalf("Alt+[ expected RightW=%d LeftW=%d, got %+v", startRightW+4, startLeftW-4, m.Layout())
+	}
+	if m.emu.Width() != m.Layout().LeftW {
+		t.Fatalf("expected emu resized to %d, got %d", m.Layout().LeftW, m.emu.Width())
+	}
+
+	// Alt+] narrows HUD by -4 cols (moves divider right).
+	m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{']'}, Alt: true})
+	if m.Layout().RightW != startRightW || m.Layout().LeftW != startLeftW {
+		t.Fatalf("Alt+] expected RightW=%d LeftW=%d, got %+v", startRightW, startLeftW, m.Layout())
+	}
+
+	// Clamp lower bound: repeated Alt+] must clamp at hudW >= 32.
+	for i := 0; i < 20; i++ {
+		m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{']'}, Alt: true})
+	}
+	if m.Layout().RightW != 32 {
+		t.Fatalf("expected lower clamp RightW=32, got %d", m.Layout().RightW)
+	}
+
+	// Clamp upper bound: repeated Alt+[ must clamp so leftW >= 40 (120 - 1 - 40 = 79).
+	for i := 0; i < 30; i++ {
+		m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'['}, Alt: true})
+	}
+	if m.Layout().LeftW != 40 || m.Layout().RightW != 79 {
+		t.Fatalf("expected upper clamp LeftW=40 RightW=79, got %+v", m.Layout())
+	}
+
+	// Mouse border drag on divider column: press at LeftW, drag to X=65 -> RightW = 120 - 1 - 65 = 54.
+	divX := m.Layout().LeftW
+	m.Update(tea.MouseMsg{X: divX, Y: 10, Button: tea.MouseButtonLeft, Action: tea.MouseActionPress})
+	if !m.draggingDivider {
+		t.Fatalf("expected mouse press on divider col %d to start draggingDivider", divX)
+	}
+	m.Update(tea.MouseMsg{X: 65, Y: 10, Button: tea.MouseButtonLeft, Action: tea.MouseActionMotion})
+	if m.Layout().LeftW != 65 || m.Layout().RightW != 54 {
+		t.Fatalf("expected drag to X=65 to set LeftW=65 RightW=54, got %+v", m.Layout())
+	}
+	if m.emu.Width() != 65 {
+		t.Fatalf("expected emu width 65 after drag, got %d", m.emu.Width())
+	}
+	if len(resizes) == 0 || resizes[len(resizes)-1][0] != 65 {
+		t.Fatalf("expected pty.Setsize callback with 65 cols, got %v", resizes)
+	}
+
+	// Release ends drag; further motion does not change layout.
+	m.Update(tea.MouseMsg{X: 65, Y: 10, Button: tea.MouseButtonLeft, Action: tea.MouseActionRelease})
+	if m.draggingDivider {
+		t.Fatalf("expected MouseActionRelease to end draggingDivider")
+	}
+	m.Update(tea.MouseMsg{X: 50, Y: 10, Button: tea.MouseButtonLeft, Action: tea.MouseActionMotion})
+	if m.Layout().LeftW != 65 {
+		t.Fatalf("expected no resize after release, got LeftW=%d", m.Layout().LeftW)
+	}
+}
+
+func TestXRayBackHistoryNavigation(t *testing.T) {
+	m, err := NewModel(Config{
+		Schema:         newMockSchema(),
+		Data:           newMockDataProvider(),
+		InitialHUDOpen: true,
+		ColorMode:      "256",
+	})
+	if err != nil {
+		t.Fatalf("NewModel: %v", err)
+	}
+	m.Update(tea.WindowSizeMsg{Width: 140, Height: 40})
+
+	// 1. Left-pane click inspects /network-instance/protocols/bgp/group/import-policy.
+	m.FeedVTOutput([]byte(
+		"--{ running }--[ network-instance default protocols bgp ]--\r\n" +
+			"A:admin@leaf1# info\r\n" +
+			"    group SPINES {\r\n" +
+			"        import-policy [ IMPORT-SPINE ]\r\n" +
+			"    }\r\n" +
+			"--{ running }--[ network-instance default protocols bgp ]--\r\n" +
+			"A:admin@leaf1# ",
+	))
+	runCmd(m, m.EvaluateContextNow())
+
+	_, cmd := m.Update(tea.MouseMsg{X: 26, Y: 3, Button: tea.MouseButtonLeft, Action: tea.MouseActionPress})
+	runCmd(m, cmd)
+
+	if m.XRayNode() == nil || m.XRayNode().Path != "/network-instance/protocols/bgp/group/import-policy" {
+		t.Fatalf("unexpected initial XRayNode: %+v", m.XRayNode())
+	}
+	if m.XRayHistoryLen() != 0 {
+		t.Fatalf("expected empty history on first X-Ray target, got %d", m.XRayHistoryLen())
+	}
+	if strings.Contains(parser.StripANSI(m.View()), "[← Back]") {
+		t.Fatalf("did not expect [← Back] badge when history is empty")
+	}
+
+	// 2. Follow LeafRef -> /routing-policy/policy/name (pushes import-policy onto history!).
+	m.Update(tea.KeyMsg{Type: tea.KeyCtrlCloseBracket}) // focus HUD
+	m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	if m.XRayNode() == nil || m.XRayNode().Path != "/routing-policy/policy/name" {
+		t.Fatalf("expected LeafRef follow to /routing-policy/policy/name, got %+v", m.XRayNode())
+	}
+	if m.XRayHistoryLen() != 1 {
+		t.Fatalf("expected history depth 1, got %d", m.XRayHistoryLen())
+	}
+
+	// 3. Inspect a 3rd schema node via Context Overview child / inspectSchemaPath (pushes /routing-policy/policy/name).
+	m.inspectSchemaPath("/interface/admin-state")
+	if m.XRayNode() == nil || m.XRayNode().Path != "/interface/admin-state" {
+		t.Fatalf("expected /interface/admin-state, got %+v", m.XRayNode())
+	}
+	if m.XRayHistoryLen() != 2 {
+		t.Fatalf("expected history depth 2, got %d", m.XRayHistoryLen())
+	}
+	view := parser.StripANSI(m.View())
+	if !strings.Contains(view, "[← Back]") {
+		t.Fatalf("expected clickable [← Back] badge in X-Ray header:\n%s", view)
+	}
+
+	// 4. Press Backspace while HUD focused in X-Ray -> pops back to /routing-policy/policy/name!
+	m.Update(tea.KeyMsg{Type: tea.KeyBackspace})
+	if m.XRayNode() == nil || m.XRayNode().Path != "/routing-policy/policy/name" {
+		t.Fatalf("expected Backspace to pop to /routing-policy/policy/name, got %+v", m.XRayNode())
+	}
+	if m.XRayHistoryLen() != 1 {
+		t.Fatalf("expected history depth 1 after Backspace, got %d", m.XRayHistoryLen())
+	}
+
+	// 5. Click the [← Back] header row -> pops back to import-policy with its cached policy preview intact!
+	_ = m.View()
+	backRow := -1
+	for rowIdx, hit := range m.hudHits {
+		if hit.kind == hudHitXRayBack {
+			backRow = rowIdx
+			break
+		}
+	}
+	if backRow < 0 {
+		t.Fatalf("could not find hudHitXRayBack row in hudHits")
+	}
+	lay := m.Layout()
+	m.Update(tea.MouseMsg{X: lay.LeftW + lay.RightW - 3, Y: backRow, Button: tea.MouseButtonLeft, Action: tea.MouseActionPress})
+	if m.XRayNode() == nil || m.XRayNode().Path != "/network-instance/protocols/bgp/group/import-policy" {
+		t.Fatalf("expected click [← Back] to restore import-policy, got %+v", m.XRayNode())
+	}
+	if m.XRayHistoryLen() != 0 {
+		t.Fatalf("expected empty history after popping back to root, got %d", m.XRayHistoryLen())
+	}
+	if !strings.Contains(parser.StripANSI(m.View()), "POLICY: IMPORT-SPINE") {
+		t.Fatalf("expected restored X-Ray entry to preserve referenced policy preview")
+	}
+}
+
+func TestSoftWrappedMidTokenContextAndFooter(t *testing.T) {
+	m, err := NewModel(Config{
+		Schema:         newMockSchema(),
+		Data:           newMockDataProvider(),
+		InitialHUDOpen: true,
+		ColorMode:      "256",
+	})
+	if err != nil {
+		t.Fatalf("NewModel: %v", err)
+	}
+	// Choose terminal size so left pane is 80 cols wide (total 128 -> HUD 48 -> Left 79; let's check exact LeftW!).
+	m.Update(tea.WindowSizeMsg{Width: 128, Height: 30})
+	leftW := m.Layout().LeftW
+
+	// Craft a real SR Linux candidate header that wraps mid-token right between "192" and ".168.100.2" at column leftW!
+	prefix := "--{ candidate shared default }--[ network-instance vrf-cust protocols bgp neighbor 192"
+	// Pad spaces before the path or adjust VRF name so "192" lands at the exact right edge of the left pane.
+	baseStart := "--{ candidate shared default }--[ network-instance "
+	baseEnd := " protocols bgp neighbor 192"
+	padLen := leftW - len(baseStart) - len(baseEnd)
+	if padLen < 1 {
+		t.Fatalf("unexpectedly small leftW=%d", leftW)
+	}
+	vrfName := strings.Repeat("v", padLen)
+	fullHeader := baseStart + vrfName + baseEnd + ".168.100.2 ]--"
+	if len(baseStart+vrfName+baseEnd) != leftW {
+		t.Fatalf("header split alignment mismatch: prefix len=%d leftW=%d", len(baseStart+vrfName+baseEnd), leftW)
+	}
+	_ = prefix
+
+	m.FeedVTOutput([]byte(fullHeader + "\r\nA:admin@leaf1# "))
+	runCmd(m, m.EvaluateContextNow())
+
+	joinedPath := strings.Join(m.CLIContext().ActivePath, "/")
+	if !strings.Contains(joinedPath, "neighbor/192.168.100.2") {
+		t.Fatalf("expected intact wrapped IP 192.168.100.2 in ActivePath, got %q (leftW=%d)", joinedPath, leftW)
+	}
+	if strings.Contains(joinedPath, "192/.168") {
+		t.Fatalf("mid-token soft-wrap corrupted IP address into %q", joinedPath)
+	}
+
+	// Verify footer breadcrumb displays intact 192.168.100.2.
+	viewLines := strings.Split(parser.StripANSI(m.View()), "\n")
+	footerLine := viewLines[len(viewLines)-1]
+	if !strings.Contains(footerLine, "192.168.100.2") {
+		t.Fatalf("expected intact 192.168.100.2 in footer breadcrumb, got: %q", footerLine)
+	}
+
+	// Verify left-pane click on the wrapped continuation row resolves intact 192.168.100.2!
+	_, cmd := m.Update(tea.MouseMsg{X: 2, Y: 1, Button: tea.MouseButtonLeft, Action: tea.MouseActionPress})
+	runCmd(m, cmd)
+	if m.XRayTarget() == nil || !strings.Contains(m.XRayTarget().ReconstructedPath, "192.168.100.2") {
+		t.Fatalf("expected ResolveClickedLineWithWidth to preserve 192.168.100.2, got %+v", m.XRayTarget())
 	}
 }

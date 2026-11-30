@@ -19,6 +19,7 @@ const (
 	hudHitInsertPolicy
 	hudHitInspectSchema
 	hudHitCopyGNMI
+	hudHitXRayBack
 )
 
 // hudHit records a clickable row in the rendered right HUD content.
@@ -693,6 +694,17 @@ func (m *Model) buildOverviewRows(w int) []hudRenderedRow {
 		add(m.styles.pathText.Render(wl), hudHit{})
 	}
 
+	// Realtime gNMI Subscribe Live State Card (Interface or BGP) pinned at top above CHILDREN.
+	if m.liveInterface != nil {
+		add(m.styles.subtleRule.Render(strings.Repeat("─", w)), hudHit{})
+		rows = append(rows, m.buildLiveInterfaceCardRows(w)...)
+		add(m.styles.subtleRule.Render(strings.Repeat("─", w)), hudHit{})
+	} else if m.liveBGP != nil {
+		add(m.styles.subtleRule.Render(strings.Repeat("─", w)), hudHit{})
+		rows = append(rows, m.buildLiveBGPCardRows(w)...)
+		add(m.styles.subtleRule.Render(strings.Repeat("─", w)), hudHit{})
+	}
+
 	if m.resolved.Node != nil {
 		node := m.resolved.Node
 		badges := m.formatNodeBadges(node)
@@ -791,7 +803,7 @@ func (m *Model) buildOverviewRows(w int) []hudRenderedRow {
 	}
 
 	add("", hudHit{})
-	add(m.styles.muted.Render(truncatePlain("Keys: F2 HUD • Ctrl+] Focus • F3 Mouse • F5 Refresh", w)), hudHit{})
+	add(m.styles.muted.Render(truncatePlain("Keys: F2 HUD • F4 Auth • Alt+[/] Width • F5 Refresh", w)), hudHit{})
 
 	return rows
 }
@@ -803,7 +815,22 @@ func (m *Model) buildXRayRows(w int) []hudRenderedRow {
 		rows = append(rows, hudRenderedRow{text: text, hit: hit})
 	}
 
-	add(m.styles.sectionTitle.Render("YANG X-RAY INSPECTOR"), hudHit{})
+	if len(m.xrayHistory) > 0 {
+		backPlain := "[← Back]"
+		titlePlain := "YANG X-RAY INSPECTOR"
+		if lipgloss.Width(titlePlain)+1+lipgloss.Width(backPlain) > w {
+			titlePlain = "YANG X-RAY"
+		}
+		left := m.styles.sectionTitle.Render(truncatePlain(titlePlain, max(6, w-lipgloss.Width(backPlain)-1)))
+		right := m.styles.backBadge.Render(backPlain)
+		gap := w - lipgloss.Width(left) - lipgloss.Width(right)
+		if gap < 1 {
+			gap = 1
+		}
+		add(left+strings.Repeat(" ", gap)+right, hudHit{kind: hudHitXRayBack})
+	} else {
+		add(m.styles.sectionTitle.Render("YANG X-RAY INSPECTOR"), hudHit{})
+	}
 
 	if m.xrayTarget == nil && m.xrayNode == nil {
 		add(m.styles.subtleRule.Render(strings.Repeat("─", w)), hudHit{})
@@ -1057,24 +1084,25 @@ func (m *Model) renderFooter(width int) string {
 		backendPart = m.styles.footerWarn.Render(" YANG-only ")
 	}
 
-	// Transient clipboard or scrollback status.
+	// Transient clipboard, scrollback, or mouse-off status.
 	statusExtra := ""
 	if m.clipboardMsg != "" {
 		statusExtra = m.styles.footerOK.Render(" ✓ " + m.clipboardMsg + " ")
 	} else if m.leftScrollOffset > 0 {
 		statusExtra = m.styles.footerWarn.Render(fmt.Sprintf(" ↑%d ", m.leftScrollOffset))
+	} else if !m.mouseEnabled {
+		statusExtra = m.styles.footerWarn.Render(" Mouse:OFF ")
 	}
 
 	// Right-side hints (adaptively shortened for narrow terminals).
-	mouseTag := "F3 Mouse"
-	if !m.mouseEnabled {
-		mouseTag = "F3 Mouse:OFF"
+	hintsPlain := " F2 HUD • F4 Auth • Alt+[/] Width • Click Inspect "
+	if width < 112 {
+		hintsPlain = " F2 HUD • F4 Auth • Click Inspect "
 	}
-	hintsPlain := " F2 HUD • " + mouseTag + " • Click Inspect "
-	if width < 96 {
-		hintsPlain = " F2 HUD • " + mouseTag + " "
+	if width < 88 {
+		hintsPlain = " F2 HUD • F4 Auth "
 	}
-	if width < 72 {
+	if width < 68 {
 		hintsPlain = " F2 HUD "
 	}
 	hintsPart := m.styles.footerHints.Render(hintsPlain)
@@ -1103,7 +1131,19 @@ func (m *Model) renderFooter(width int) string {
 	leftSide := brand + sep + dsPart + crumbPart
 	rightSide := statusExtra + backendPart + sep + hintsPart
 
-	gap := width - lipgloss.Width(leftSide) - lipgloss.Width(rightSide)
+	leftW := lipgloss.Width(leftSide)
+	rightW := lipgloss.Width(rightSide)
+	gap := width - leftW - rightW
+
+	// Record exact interactive click boundaries for the gNMI/YANG-only status badge and right hints.
+	rightStart := leftW
+	if gap > 0 {
+		rightStart = leftW + gap
+	}
+	m.footerAuthStartX = rightStart + lipgloss.Width(statusExtra)
+	m.footerAuthEndX = m.footerAuthStartX + lipgloss.Width(backendPart)
+	m.footerHintsStartX = m.footerAuthEndX + lipgloss.Width(sep)
+
 	if gap < 0 {
 		return fitStyledLine(leftSide+rightSide, width)
 	}

@@ -47,8 +47,19 @@ type themeStyles struct {
 	badgeNeutral  lipgloss.Style
 	statusUp      lipgloss.Style
 	statusDown    lipgloss.Style
+	statusWarn    lipgloss.Style
+	liveBadge     lipgloss.Style
+	backBadge     lipgloss.Style
 	rowSelected   lipgloss.Style
 	quickKeyBadge lipgloss.Style
+
+	// Auth modal overlay
+	modalBorder      lipgloss.Style
+	modalBg          lipgloss.Style
+	modalTitle       lipgloss.Style
+	modalInput       lipgloss.Style
+	modalInputActive lipgloss.Style
+	modalError       lipgloss.Style
 
 	// Footer bar
 	footerBg        lipgloss.Style
@@ -122,8 +133,18 @@ func newThemeStyles(profile termenv.Profile) themeStyles {
 		badgeNeutral:  s().Foreground(cMuted),
 		statusUp:      s().Foreground(cGreen),
 		statusDown:    s().Foreground(cRed),
+		statusWarn:    s().Foreground(cAmber),
+		liveBadge:     s().Foreground(cGreen).Bold(true),
+		backBadge:     s().Foreground(cAccent).Bold(true),
 		rowSelected:   s().Background(cSelectBg).Foreground(cBright).Bold(true),
 		quickKeyBadge: s().Foreground(cAccent),
+
+		modalBorder:      s().Foreground(cBorderFocus).Background(cBarBg).Bold(true),
+		modalBg:          s().Foreground(cText).Background(cBarBg),
+		modalTitle:       s().Foreground(cBright).Background(cBrandBg).Bold(true),
+		modalInput:       s().Foreground(cText).Background(lipgloss.Color("236")),
+		modalInputActive: s().Foreground(cBright).Background(cTabActiveBg).Bold(true),
+		modalError:       s().Foreground(cRed).Background(cBarBg).Bold(true),
 
 		footerBg:        s().Background(cBarBg).Foreground(cText),
 		footerBrand:     s().Background(cBrandBg).Foreground(cBright).Bold(true),

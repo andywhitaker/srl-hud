@@ -118,15 +118,18 @@ func run(args []string) int {
 	}
 
 	// Discover live gNMI datastore provider; degrade gracefully to YANG-only NoopProvider.
-	var dataProvider model.DataProvider
-	gnmiProvider, dsErr := datastore.Discover(datastore.Config{
+	baseDSCfg := datastore.Config{
 		SocketPath:         *socketPath,
 		Address:            *address,
-		Username:           *username,
-		Password:           *password,
 		UseTLS:             *useTLS,
 		InsecureSkipVerify: *insecureTLS,
-	})
+	}
+	discoverCfg := baseDSCfg
+	discoverCfg.Username = *username
+	discoverCfg.Password = *password
+
+	var dataProvider model.DataProvider
+	gnmiProvider, dsErr := datastore.Discover(discoverCfg)
 	if dsErr != nil {
 		dataProvider = datastore.NewNoopProvider(dsErr.Error())
 	} else {
@@ -136,15 +139,27 @@ func run(args []string) int {
 		_ = dataProvider.Close()
 	}()
 
+	defaultUser := strings.TrimSpace(*username)
+	if defaultUser == "" {
+		defaultUser = strings.TrimSpace(os.Getenv("SRL_HUD_USER"))
+	}
+	if defaultUser == "" {
+		defaultUser = strings.TrimSpace(os.Getenv("GNMI_USER"))
+	}
+
 	childCmd := resolveChildCommand(*cmdOverride, fs.Args())
 
 	err := tui.Run(tui.Config{
-		Command:        childCmd,
-		Schema:         schemaProvider,
-		Data:           dataProvider,
-		InitialHUDOpen: !*noHUD,
-		ColorMode:      normalizedColor,
-		Version:        version,
+		Command: childCmd,
+		Schema:  schemaProvider,
+		Data:    dataProvider,
+		ConnectFunc: func(user, pass string) (model.DataProvider, error) {
+			return datastore.ConnectWithCredentials(baseDSCfg, user, pass)
+		},
+		DefaultUsername: defaultUser,
+		InitialHUDOpen:  !*noHUD,
+		ColorMode:       normalizedColor,
+		Version:         version,
 	})
 	if err != nil {
 		var tuiExit *tui.ExitError

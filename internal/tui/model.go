@@ -1,6 +1,7 @@
 package tui
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"sort"
@@ -17,6 +18,22 @@ import (
 	"srl-hud/internal/parser"
 )
 
+const maxXRayHistory = 20
+
+// xraySnapshot stores a prior YANG X-Ray view for Back history navigation.
+type xraySnapshot struct {
+	target        *model.ClickedTarget
+	node          *model.SchemaNode
+	stateValue    string
+	stateErr      error
+	policy        *model.RoutingPolicyInfo
+	prefixSet     *model.PrefixSetInfo
+	objectPath    string
+	objectPreview []string
+	objectErr     error
+	scroll        int
+}
+
 // Model implements tea.Model for the srl-hud split-pane sr_cli wrapper and contextual HUD.
 type Model struct {
 	cfg Config
@@ -27,13 +44,15 @@ type Model struct {
 	styles       themeStyles
 
 	// Layout & focus state.
-	width        int
-	height       int
-	hudOpen      bool
-	focus        FocusPane
-	activeTab    HUDTab
-	mouseEnabled bool
-	layout       Layout
+	width            int
+	height           int
+	hudOpen          bool
+	hudWidthOverride int
+	draggingDivider  bool
+	focus            FocusPane
+	activeTab        HUDTab
+	mouseEnabled     bool
+	layout           Layout
 
 	// VT100 emulator & PTY hooks.
 	emu              *vt.SafeEmulator
@@ -67,11 +86,26 @@ type Model struct {
 	genericLoading    bool
 	genericErr        error
 
+	// Realtime gNMI Subscribe watch state.
+	activeWatchTarget model.WatchTarget
+	watchSeq          uint64
+	watchCancel       context.CancelFunc
+	liveInterface     *model.LiveInterfaceState
+	liveBGP           *model.LiveBGPState
+	liveWatchErr      error
+	liveWatchSynced   bool
+
+	// Interactive F4 gNMI authentication modal state.
+	authModal authModalState
+
 	// HUD navigation & scroll state.
-	selectedIdx   int
-	contextScroll int
-	xrayScroll    int
-	hudHits       []hudHit
+	selectedIdx       int
+	contextScroll     int
+	xrayScroll        int
+	hudHits           []hudHit
+	footerAuthStartX  int
+	footerAuthEndX    int
+	footerHintsStartX int
 
 	// YANG X-Ray state.
 	xrayTarget        *model.ClickedTarget
@@ -87,6 +121,7 @@ type Model struct {
 	xrayObjectLoading bool
 	xrayObjectErr     error
 	xrayFetchSeq      uint64
+	xrayHistory       []xraySnapshot
 
 	// Transient clipboard feedback.
 	clipboardMsg string
@@ -138,10 +173,17 @@ func NewModel(cfg Config) (*Model, error) {
 // Run launches the interactive srl-hud TUI wrapping cfg.Command (default /usr/local/bin/sr_cli)
 // in a real PTY and blocks until the wrapped CLI exits.
 func Run(cfg Config) error {
+	initialData := cfg.Data
 	m, err := NewModel(cfg)
 	if err != nil {
 		return err
 	}
+	defer func() {
+		m.stopWatch()
+		if m.cfg.Data != nil && m.cfg.Data != initialData {
+			_ = m.cfg.Data.Close()
+		}
+	}()
 
 	// Best-effort initial terminal size so child PTY starts at accurate dimensions.
 	initW, initH := m.width, m.height
@@ -149,7 +191,7 @@ func Run(cfg Config) error {
 		initW, initH = cols, rows
 		m.width = initW
 		m.height = initH
-		m.layout = computeLayout(initW, initH, m.hudOpen)
+		m.layout = computeLayoutWithOverride(initW, initH, m.hudOpen, m.hudWidthOverride)
 		m.emu.Resize(m.layout.LeftW, m.layout.BodyH)
 	}
 
@@ -232,10 +274,17 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, scheduleContextDebounceCmd(m.debounceSeq)
 
 	case ptyExitMsg:
+		m.stopWatch()
 		m.exited = true
 		m.exitCode = msg.code
 		m.exitErr = msg.err
 		return m, tea.Quit
+
+	case watchUpdateMsg:
+		return m.handleWatchUpdateMsg(msg)
+
+	case authResultMsg:
+		return m.handleAuthResultMsg(msg)
 
 	case contextDebounceMsg:
 		if msg.seq != m.debounceSeq {
@@ -359,31 +408,37 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 func (m *Model) View() string {
 	lay := m.layout
 	if lay.TotalW <= 0 || lay.TotalH <= 0 {
-		lay = computeLayout(m.width, m.height, m.hudOpen)
+		lay = computeLayoutWithOverride(m.width, m.height, m.hudOpen, m.hudWidthOverride)
 		m.layout = lay
 	}
 
-	showCursor := m.focus == FocusCLI || !lay.ShowHUD
+	showCursor := !m.authModal.open && (m.focus == FocusCLI || !lay.ShowHUD)
 	leftLines := renderVTLines(m.emu, lay.LeftW, lay.BodyH, showCursor, m.leftScrollOffset, m.colorProfile)
 
-	var outLines []string
+	var bodyLines []string
 	if lay.ShowHUD {
 		rightLines := m.renderHUD(lay.RightW, lay.BodyH)
 		divStyle := m.styles.dividerIdle
-		if m.focus == FocusHUD {
+		if m.focus == FocusHUD || m.draggingDivider {
 			divStyle = m.styles.dividerFocused
 		}
 		divChar := divStyle.Render("│")
 
-		outLines = make([]string, 0, lay.TotalH)
+		bodyLines = make([]string, 0, lay.BodyH)
 		for y := 0; y < lay.BodyH; y++ {
-			outLines = append(outLines, leftLines[y]+divChar+rightLines[y])
+			bodyLines = append(bodyLines, leftLines[y]+divChar+rightLines[y])
 		}
 	} else {
-		outLines = make([]string, 0, lay.TotalH)
-		outLines = append(outLines, leftLines...)
+		bodyLines = make([]string, 0, lay.BodyH)
+		bodyLines = append(bodyLines, leftLines...)
 	}
 
+	if m.authModal.open {
+		bodyLines = m.renderAuthModalOverlay(bodyLines, lay.TotalW, lay.BodyH)
+	}
+
+	outLines := make([]string, 0, lay.TotalH)
+	outLines = append(outLines, bodyLines...)
 	if lay.FooterH > 0 {
 		outLines = append(outLines, m.renderFooter(lay.TotalW))
 	}
@@ -394,6 +449,11 @@ func (m *Model) View() string {
 // handleKeyMsg intercepts srl-hud global hotkeys, routes HUD keys when focused,
 // and forwards everything else cleanly to the child PTY.
 func (m *Model) handleKeyMsg(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	// 0. When the interactive F4 gNMI login modal is open, capture all keys cleanly.
+	if m.authModal.open {
+		return m.handleAuthModalKeyMsg(msg)
+	}
+
 	// 1. Always-intercepted global hotkeys (non-conflicting with sr_cli).
 	switch msg.Type {
 	case tea.KeyF2, tea.KeyCtrlBackslash:
@@ -421,13 +481,31 @@ func (m *Model) handleKeyMsg(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		}
 		return m, tea.DisableMouse
 
+	case tea.KeyF4:
+		m.openAuthModal()
+		return m, nil
+
 	case tea.KeyF5:
 		return m, m.forceRefreshCmd()
 	}
 
+	// Alt+[ / Alt+] resize the HUD divider by +/-4 columns when HUD is open;
 	// Alt+1 .. Alt+9 quick insert candidates directly into PTY stdin even while CLI is focused!
 	if msg.Alt && msg.Type == tea.KeyRunes && len(msg.Runes) == 1 {
 		r := msg.Runes[0]
+		if (r == '[' || r == ']') && m.hudOpen && m.layout.ShowHUD {
+			baseW := m.layout.RightW
+			if m.hudWidthOverride > 0 {
+				baseW = m.hudWidthOverride
+			}
+			delta := 4
+			if r == ']' {
+				delta = -4
+			}
+			m.hudWidthOverride = clampHUDWidthOverride(m.width, baseW+delta)
+			m.applyLayoutResize()
+			return m, nil
+		}
 		if r >= '1' && r <= '9' && m.hudOpen && m.activeTab == HUDTabContext && m.resolved.ViewKind != HUDViewOverview {
 			idx := int(r - '1')
 			if val, ok := m.candidateValueAt(idx); ok {
@@ -474,6 +552,12 @@ func (m *Model) handleHUDKeyMsg(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 
 	case tea.KeyEnter:
 		return m.activateSelectedHUDItem()
+
+	case tea.KeyBackspace:
+		if m.activeTab == HUDTabXRay {
+			m.popXRayHistory()
+		}
+		return m, nil
 
 	case tea.KeyRunes:
 		if len(msg.Runes) == 1 {
@@ -550,9 +634,31 @@ func (m *Model) activateSelectedHUDItem() (tea.Model, tea.Cmd) {
 }
 
 // handleMouseMsg processes left-pane Click-to-Inspect YANG X-Ray, right-pane HUD clicks,
-// and scroll wheel events on both panes.
+// divider drag resizing, footer clicks, and scroll wheel events on both panes.
 func (m *Model) handleMouseMsg(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
+	if m.authModal.open {
+		return m, nil
+	}
+
 	lay := m.layout
+
+	// Active divider drag tracking.
+	if m.draggingDivider {
+		switch msg.Action {
+		case tea.MouseActionRelease:
+			m.draggingDivider = false
+			return m, nil
+		case tea.MouseActionMotion:
+			if lay.ShowHUD {
+				desired := clampHUDWidthOverride(lay.TotalW, lay.TotalW-1-msg.X)
+				if desired != m.layout.RightW {
+					m.hudWidthOverride = desired
+					m.applyLayoutResize()
+				}
+			}
+			return m, nil
+		}
+	}
 
 	// Wheel scrolling.
 	if msg.Button == tea.MouseButtonWheelUp || msg.Button == tea.MouseButtonWheelDown {
@@ -582,14 +688,28 @@ func (m *Model) handleMouseMsg(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 
-	// Only act on left mouse press.
+	// Only act on left mouse press below.
 	if msg.Action != tea.MouseActionPress || msg.Button != tea.MouseButtonLeft {
 		return m, nil
 	}
 
-	// Footer clicks: toggle HUD if clicking near right hints.
+	// Divider drag initiation: press on vertical divider column (leftW on row 0; leftW-1..leftW+1 on body rows).
+	if lay.ShowHUD && msg.Y >= 0 && msg.Y < lay.BodyH &&
+		(msg.X == lay.LeftW || (msg.Y > 0 && msg.X >= lay.LeftW-1 && msg.X <= lay.LeftW+1)) {
+		m.draggingDivider = true
+		return m, nil
+	}
+
+	// Footer clicks: click gNMI/YANG-only status to open F4 auth modal, or hints to toggle HUD.
 	if lay.FooterH > 0 && msg.Y == lay.BodyH {
-		if msg.X >= lay.TotalW-28 {
+		if m.footerAuthEndX == 0 {
+			_ = m.renderFooter(lay.TotalW)
+		}
+		if msg.X >= m.footerAuthStartX && msg.X < m.footerAuthEndX {
+			m.openAuthModal()
+			return m, nil
+		}
+		if m.footerHintsStartX > 0 && msg.X >= m.footerHintsStartX {
 			m.toggleHUD()
 			return m, m.EvaluateContextNow()
 		}
@@ -641,6 +761,10 @@ func (m *Model) handleMouseMsg(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 
 			case hudHitCopyGNMI:
 				return m, m.copyGNMIPathCmd(hit.value)
+
+			case hudHitXRayBack:
+				m.popXRayHistory()
+				return m, nil
 			}
 		}
 		m.focus = FocusHUD
@@ -673,7 +797,11 @@ func (m *Model) handleLeftPaneClick(col, row int) tea.Cmd {
 		absRow = len(allLines) - 1
 	}
 
-	target := parser.ResolveClickedLine(allLines, absRow, col, m.cliCtx, m.cfg.Schema)
+	paneW := 0
+	if m.emu != nil {
+		paneW = m.emu.Width()
+	}
+	target := parser.ResolveClickedLineWithWidth(allLines, absRow, col, paneW, m.cliCtx, m.cfg.Schema)
 	if target.SchemaPath == "" && target.ReconstructedPath == "" {
 		return nil
 	}
@@ -683,6 +811,7 @@ func (m *Model) handleLeftPaneClick(col, row int) tea.Cmd {
 		m.hudOpen = true
 		m.applyLayoutResize()
 	}
+	m.pushXRayHistory(target.SchemaPath, target.ReconstructedPath, target.ReferencedValue)
 	m.activeTab = HUDTabXRay
 	m.xrayScroll = 0
 
@@ -782,6 +911,7 @@ func (m *Model) inspectSchemaPath(schemaPath string) tea.Cmd {
 		m.hudOpen = true
 		m.applyLayoutResize()
 	}
+	m.pushXRayHistory(norm, norm, "")
 	m.activeTab = HUDTabXRay
 	m.xrayScroll = 0
 	m.xrayTarget = &model.ClickedTarget{
@@ -803,6 +933,78 @@ func (m *Model) inspectSchemaPath(schemaPath string) tea.Cmd {
 	return nil
 }
 
+// pushXRayHistory saves the current non-empty X-Ray view onto the bounded Back history stack
+// before navigating to a different X-Ray target.
+func (m *Model) pushXRayHistory(nextSchemaPath, nextReconstructedPath, nextRefVal string) {
+	if m.xrayTarget == nil && m.xrayNode == nil {
+		return
+	}
+	curSchema := ""
+	curRecon := ""
+	curRef := ""
+	if m.xrayTarget != nil {
+		curSchema = m.xrayTarget.SchemaPath
+		curRecon = m.xrayTarget.ReconstructedPath
+		curRef = m.xrayTarget.ReferencedValue
+	} else if m.xrayNode != nil {
+		curSchema = m.xrayNode.Path
+		curRecon = m.xrayNode.Path
+	}
+	if model.NormalizePath(curSchema) == model.NormalizePath(nextSchemaPath) &&
+		curRecon == nextReconstructedPath && curRef == nextRefVal {
+		return
+	}
+
+	snap := xraySnapshot{
+		node:       m.xrayNode,
+		stateValue: m.xrayStateValue,
+		stateErr:   m.xrayStateErr,
+		policy:     m.xrayPolicy,
+		prefixSet:  m.xrayPrefixSet,
+		objectPath: m.xrayObjectPath,
+		objectErr:  m.xrayObjectErr,
+		scroll:     m.xrayScroll,
+	}
+	if m.xrayTarget != nil {
+		cp := *m.xrayTarget
+		snap.target = &cp
+	}
+	if len(m.xrayObjectPreview) > 0 {
+		snap.objectPreview = append([]string(nil), m.xrayObjectPreview...)
+	}
+
+	m.xrayHistory = append(m.xrayHistory, snap)
+	if len(m.xrayHistory) > maxXRayHistory {
+		m.xrayHistory = m.xrayHistory[len(m.xrayHistory)-maxXRayHistory:]
+	}
+}
+
+// popXRayHistory pops and restores the most recent X-Ray view from xrayHistory.
+func (m *Model) popXRayHistory() bool {
+	if len(m.xrayHistory) == 0 {
+		return false
+	}
+	snap := m.xrayHistory[len(m.xrayHistory)-1]
+	m.xrayHistory = m.xrayHistory[:len(m.xrayHistory)-1]
+
+	m.xrayFetchSeq++
+	m.activeTab = HUDTabXRay
+	m.xrayTarget = snap.target
+	m.xrayNode = snap.node
+	m.xrayStateValue = snap.stateValue
+	m.xrayStateErr = snap.stateErr
+	m.xrayStateLoading = false
+	m.xrayPolicy = snap.policy
+	m.xrayPolicyLoading = false
+	m.xrayPrefixSet = snap.prefixSet
+	m.xrayObjectPath = snap.objectPath
+	m.xrayObjectPreview = snap.objectPreview
+	m.xrayObjectLoading = false
+	m.xrayObjectErr = snap.objectErr
+	m.xrayScroll = snap.scroll
+	return true
+}
+
 func (m *Model) lookupSchemaWithFallback(schemaPath string) *model.SchemaNode {
 	if m.cfg.Schema == nil || schemaPath == "" {
 		return nil
@@ -821,7 +1023,8 @@ func (m *Model) lookupSchemaWithFallback(schemaPath string) *model.SchemaNode {
 }
 
 // EvaluateContextNow synchronously parses the current VT screen buffer and returns any
-// async DataProvider commands needed for the resolved contextual HUD view.
+// async DataProvider commands (leafref fetches + realtime gNMI Subscribe watch) needed for
+// the resolved contextual HUD view.
 func (m *Model) EvaluateContextNow() tea.Cmd {
 	lines, cursorRow, _ := extractContextScreenLines(m.emu)
 	prevView := m.resolved.ViewKind
@@ -829,7 +1032,11 @@ func (m *Model) EvaluateContextNow() tea.Cmd {
 	prevSchemaPath := m.resolved.SchemaPath
 	prevScopeKey := formatScopeKey(m.resolved.ScopeKeys)
 
-	m.cliCtx = parser.ParsePromptAndLine(lines, cursorRow)
+	paneW := 0
+	if m.emu != nil {
+		paneW = m.emu.Width()
+	}
+	m.cliCtx = parser.ParsePromptAndLineWithWidth(lines, cursorRow, paneW)
 	m.resolved = resolveActiveContext(m.cliCtx, m.cfg.Schema)
 
 	// Reset selection index when switching to a different contextual view, container, or scope.
@@ -841,7 +1048,20 @@ func (m *Model) EvaluateContextNow() tea.Cmd {
 		m.contextScroll = 0
 	}
 
-	return m.fetchContextDataCmd(false)
+	var cmds []tea.Cmd
+	if cmd := m.fetchContextDataCmd(false); cmd != nil {
+		cmds = append(cmds, cmd)
+	}
+	if cmd := m.syncWatchTarget(); cmd != nil {
+		cmds = append(cmds, cmd)
+	}
+	if len(cmds) == 0 {
+		return nil
+	}
+	if len(cmds) == 1 {
+		return cmds[0]
+	}
+	return tea.Batch(cmds...)
 }
 
 func (m *Model) forceRefreshCmd() tea.Cmd {
@@ -850,6 +1070,7 @@ func (m *Model) forceRefreshCmd() tea.Cmd {
 	m.genericFetchedAt = time.Time{}
 	m.prefixSets = make(map[string]*model.PrefixSetInfo)
 	m.prefixSetsLoading = make(map[string]bool)
+	m.stopWatch()
 
 	var cmds []tea.Cmd
 	if cmd := m.EvaluateContextNow(); cmd != nil {
@@ -986,14 +1207,18 @@ func (m *Model) toggleHUD() {
 	m.hudOpen = !m.hudOpen
 	if !m.hudOpen {
 		m.focus = FocusCLI
+		m.draggingDivider = false
+		m.stopWatch()
 	}
 	m.applyLayoutResize()
 }
 
 func (m *Model) applyLayoutResize() {
-	m.layout = computeLayout(m.width, m.height, m.hudOpen)
+	m.layout = computeLayoutWithOverride(m.width, m.height, m.hudOpen, m.hudWidthOverride)
 	if !m.layout.ShowHUD {
 		m.focus = FocusCLI
+		m.draggingDivider = false
+		m.stopWatch()
 	}
 	if m.emu != nil {
 		m.emu.Resize(m.layout.LeftW, m.layout.BodyH)
@@ -1138,6 +1363,24 @@ func (m *Model) XRayTarget() *model.ClickedTarget { return m.xrayTarget }
 
 // XRayNode returns the SchemaNode currently displayed in YANG X-Ray, if any.
 func (m *Model) XRayNode() *model.SchemaNode { return m.xrayNode }
+
+// XRayHistoryLen returns the current depth of the YANG X-Ray Back history stack.
+func (m *Model) XRayHistoryLen() int { return len(m.xrayHistory) }
+
+// AuthModalOpen reports whether the F4 gNMI authentication modal is currently open.
+func (m *Model) AuthModalOpen() bool { return m.authModal.open }
+
+// ActiveWatchTarget returns the currently active realtime gNMI Subscribe WatchTarget.
+func (m *Model) ActiveWatchTarget() model.WatchTarget { return m.activeWatchTarget }
+
+// LiveInterface returns the latest realtime LiveInterfaceState snapshot, if any.
+func (m *Model) LiveInterface() *model.LiveInterfaceState { return m.liveInterface }
+
+// LiveBGP returns the latest realtime LiveBGPState snapshot, if any.
+func (m *Model) LiveBGP() *model.LiveBGPState { return m.liveBGP }
+
+// HUDWidthOverride returns the active user-resized HUD width override (0 = auto 38%).
+func (m *Model) HUDWidthOverride() int { return m.hudWidthOverride }
 
 // FeedVTOutput writes terminal output directly into the VT100 emulator (useful for tests).
 func (m *Model) FeedVTOutput(data []byte) {

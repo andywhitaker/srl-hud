@@ -72,6 +72,15 @@ func (p *GNMIProvider) Close() error {
 
 // probe performs a lightweight authenticated gNMI Get to verify transport & credentials.
 func (p *GNMIProvider) probe(ctx context.Context) error {
+	if err := p.probeRaw(ctx); err != nil {
+		return formatGNMIError(p.backendName, err)
+	}
+	return nil
+}
+
+// probeRaw performs the authenticated gNMI Get on /system/information/version and
+// returns the raw gRPC error (treating NotFound as auth/connectivity success).
+func (p *GNMIProvider) probeRaw(ctx context.Context) error {
 	req := &gnmi.GetRequest{
 		Path: []*gnmi.Path{
 			{
@@ -92,7 +101,7 @@ func (p *GNMIProvider) probe(ctx context.Context) error {
 			// Server is reachable and accepted authentication; path simply absent.
 			return nil
 		}
-		return formatGNMIError(p.backendName, err)
+		return err
 	}
 	return nil
 }
@@ -1876,6 +1885,8 @@ func jsonString(m map[string]any, key string) string {
 	switch val := v.(type) {
 	case string:
 		return val
+	case json.Number:
+		return val.String()
 	case float64:
 		if val == float64(int64(val)) {
 			return strconv.FormatInt(int64(val), 10)
@@ -1902,6 +1913,14 @@ func jsonInt(m map[string]any, key string) int {
 	switch val := v.(type) {
 	case float64:
 		return int(val)
+	case json.Number:
+		if i, err := val.Int64(); err == nil {
+			return int(i)
+		}
+		if f, err := val.Float64(); err == nil {
+			return int(f)
+		}
+		return 0
 	case int:
 		return val
 	case int64:

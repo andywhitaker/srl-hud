@@ -3,6 +3,7 @@ package parser
 import (
 	"regexp"
 	"strings"
+	"unicode/utf8"
 
 	"srl-hud/internal/model"
 )
@@ -180,6 +181,14 @@ func parseBashPrompt(line string) (host, rawCmd string, ok bool) {
 // the parsed SR Linux CLIContext (datastore, mode, dirty flag, prompt path, active command,
 // resolved ActivePath, current token, and trailing space status).
 func ParsePromptAndLine(lines []string, cursorRow int) model.CLIContext {
+	return ParsePromptAndLineWithWidth(lines, cursorRow, 0)
+}
+
+// ParsePromptAndLineWithWidth is like ParsePromptAndLine, but also accepts the terminal
+// pane width (in columns) when known. A positive paneWidth enables exact mid-token
+// soft-wrap detection on wrapped "--{ ... }--[ ... ]--" prompt headers even when
+// callers strip trailing spaces from terminal rows (e.g. extractRowText).
+func ParsePromptAndLineWithWidth(lines []string, cursorRow int, paneWidth int) model.CLIContext {
 	ctx := model.CLIContext{
 		Mode:      model.CLIModeUnknown,
 		PromptRow: -1,
@@ -211,7 +220,7 @@ func ParsePromptAndLine(lines []string, cursorRow int) model.CLIContext {
 		ctx.Mode = model.CLIModePager
 		ctx.PromptRow = targetRow
 		// Enrich with the nearest enclosing SR Linux prompt header above.
-		if hdr, slot, user, host, ok := findEnclosingPrompt(lines, targetRow-1); ok {
+		if hdr, slot, user, host, ok := findEnclosingPrompt(lines, targetRow-1, paneWidth); ok {
 			applyHeader(&ctx, hdr)
 			ctx.SlotPrefix = slot
 			ctx.Username = user
@@ -227,7 +236,7 @@ func ParsePromptAndLine(lines []string, cursorRow int) model.CLIContext {
 		ctx.Username = user
 		ctx.Hostname = host
 		ctx.PromptRow = targetRow
-		if hdr, ok := findHeaderDirectlyAbove(lines, targetRow); ok {
+		if hdr, ok := findHeaderDirectlyAbove(lines, targetRow, paneWidth); ok {
 			applyHeader(&ctx, hdr)
 		}
 		populateCommandContext(&ctx, rawCmd)
@@ -236,7 +245,7 @@ func ParsePromptAndLine(lines []string, cursorRow int) model.CLIContext {
 
 	// 3. Detect if cursor is sitting directly on a "--{ ... }--[ ... ]--" header line
 	// (single-line or soft-wrapped across multiple terminal rows).
-	if hdr, _, ok := parseWrappedSRLHeaderAt(lines, targetRow); ok {
+	if hdr, _, ok := parseWrappedSRLHeaderAt(lines, targetRow, paneWidth); ok {
 		ctx.Mode = model.CLIModeCLI
 		ctx.PromptRow = targetRow
 		applyHeader(&ctx, hdr)
@@ -255,7 +264,7 @@ func ParsePromptAndLine(lines []string, cursorRow int) model.CLIContext {
 
 	// 5. Unknown line: still attach enclosing prompt metadata if visible above,
 	// without falsely claiming Mode == cli.
-	if hdr, slot, user, host, ok := findEnclosingPrompt(lines, targetRow-1); ok {
+	if hdr, slot, user, host, ok := findEnclosingPrompt(lines, targetRow-1, paneWidth); ok {
 		applyHeader(&ctx, hdr)
 		ctx.SlotPrefix = slot
 		ctx.Username = user
@@ -276,36 +285,208 @@ func applyHeader(ctx *model.CLIContext, hdr srlHeaderInfo) {
 
 // joinWrappedHeaderLines joins contiguous lines of a soft-wrapped "--{ ... }--[ ... ]--" header.
 func joinWrappedHeaderLines(parts []string) string {
+	return joinWrappedHeaderLinesWithWidth(parts, 0)
+}
+
+// joinWrappedHeaderLinesWithWidth joins contiguous lines of a soft-wrapped
+// "--{ ... }--[ ... ]--" header without inserting spurious spaces across mid-token wraps,
+// while preserving word boundaries when wrapping occurred on whitespace.
+func joinWrappedHeaderLinesWithWidth(parts []string, paneWidth int) string {
 	var sb strings.Builder
-	for i, part := range parts {
-		if i == 0 {
-			sb.WriteString(strings.TrimLeft(part, " \t"))
+	prevRaw := ""
+	hasPrev := false
+	pendingSpace := false
+
+	for _, part := range parts {
+		trimmed := strings.TrimSpace(part)
+		if trimmed == "" {
+			if hasPrev {
+				pendingSpace = true
+			}
 			continue
 		}
-		prev := sb.String()
-		trimmedNext := strings.TrimLeft(part, " \t")
-		if trimmedNext == "" {
+		if !hasPrev {
+			sb.WriteString(trimmed)
+			prevRaw = part
+			hasPrev = true
 			continue
 		}
-		// Keep direct adjacency when the wrap split punctuation like "]--" or "--{",
-		// otherwise insert a space if not already separated by whitespace.
-		needsSpace := len(prev) > 0 &&
-			prev[len(prev)-1] != ' ' &&
-			prev[len(prev)-1] != '\t' &&
-			prev[len(prev)-1] != '-' &&
-			prev[len(prev)-1] != ']' &&
-			trimmedNext[0] != '-'
-		if needsSpace {
+		if pendingSpace || !shouldJoinHeaderWithoutSpace(prevRaw, part, paneWidth) {
 			sb.WriteByte(' ')
 		}
-		sb.WriteString(trimmedNext)
+		sb.WriteString(trimmed)
+		prevRaw = part
+		pendingSpace = false
 	}
 	return sb.String()
 }
 
+// shouldJoinHeaderWithoutSpace reports whether two adjacent rows of a soft-wrapped SR Linux
+// prompt header were split mid-token (return true -> join with "") rather than on a space
+// boundary (return false -> join with " ").
+func shouldJoinHeaderWithoutSpace(prevRaw, nextRaw string, paneWidth int) bool {
+	prevTrimmed := strings.TrimRight(prevRaw, " \t")
+	if prevTrimmed == "" {
+		return true
+	}
+	nextTrimmedLeft := strings.TrimLeft(nextRaw, " \t")
+	if nextTrimmedLeft == "" {
+		return true
+	}
+
+	// 1. Explicit whitespace at the wrap boundary (untrimmed trailing space on prev
+	// or leading space on next) always marks a space boundary.
+	if len(prevRaw) > len(prevTrimmed) || len(nextRaw) > len(nextTrimmedLeft) {
+		return false
+	}
+
+	lastPrev := prevTrimmed[len(prevTrimmed)-1]
+	firstNext := nextTrimmedLeft[0]
+
+	// 2. Header section closers "]--" and "}--[" are always preceded by a space.
+	if firstNext == ']' || firstNext == '}' {
+		return false
+	}
+
+	// 3. Structural header delimiter splits: "]--", "--{", "}--[".
+	if (lastPrev == ']' || lastPrev == '}') && firstNext == '-' {
+		return true
+	}
+	if lastPrev == '-' && (firstNext == '-' || firstNext == '{' || firstNext == '[') {
+		return true
+	}
+
+	// 4. Exact pane-width soft-wrap detection:
+	// When paneWidth > 0, if prevTrimmed fills the full pane width (no space before margin)
+	// and nextRaw did not start with whitespace or a closing delimiter, the terminal wrapped mid-token.
+	if paneWidth > 0 && utf8.RuneCountInString(prevTrimmed) >= paneWidth {
+		return true
+	}
+
+	// 5. Mid-token punctuation continuation heuristics (works when paneWidth == 0 or after resize):
+	// Next line begins with continuation punctuation (e.g. ".168.100.2", ":1::1", "/1.0", "-cust").
+	switch firstNext {
+	case '.', ':', '-', '_':
+		return true
+	case '/':
+		if lastPrev != '[' {
+			return true
+		}
+	}
+
+	// Previous line ends with continuation punctuation (e.g. "192.", "2001:db8:", "ethernet-1/", "vrf-").
+	switch lastPrev {
+	case '.', '-', '_', '[':
+		return true
+	case '/':
+		// Standalone root slash ("[ /" or " /") is its own token, not a mid-token split.
+		if !endsWithStandaloneSlash(prevTrimmed) {
+			return true
+		}
+	case ':':
+		// Single trailing ':' is always mid-token (e.g. "2001:db8:" + "1::1").
+		// Double trailing "::" may either continue an IPv6 address ("2001:db8::" + "1")
+		// or terminate an IPv6 address before a child container ("2001:db8::" + "transport").
+		if !strings.HasSuffix(prevTrimmed, "::") || startsWithIPv6Continuation(nextTrimmedLeft) {
+			return true
+		}
+	}
+
+	// 6. Mid-IPv4 / mid-IPv6 digit splits without punctuation at the exact boundary
+	// (e.g. "192.168.1" + "00.2" or "2001:db" + "8:1::1").
+	if isSplitIPToken(prevTrimmed, nextTrimmedLeft) {
+		return true
+	}
+
+	return false
+}
+
+func endsWithStandaloneSlash(s string) bool {
+	if !strings.HasSuffix(s, "/") {
+		return false
+	}
+	if len(s) == 1 {
+		return true
+	}
+	prev := s[len(s)-2]
+	return prev == ' ' || prev == '\t' || prev == '['
+}
+
+func startsWithIPv6Continuation(s string) bool {
+	end := 0
+	for end < len(s) && s[end] != ' ' && s[end] != '\t' && s[end] != ']' {
+		end++
+	}
+	tok := s[:end]
+	if tok == "" {
+		return false
+	}
+	for i := 0; i < len(tok); i++ {
+		c := tok[i]
+		isHex := (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+		if !isHex && c != ':' && c != '.' && c != '/' {
+			return false
+		}
+	}
+	return true
+}
+
+func isSplitIPToken(prevTrimmed, nextTrimmedLeft string) bool {
+	pStart := len(prevTrimmed)
+	for pStart > 0 && prevTrimmed[pStart-1] != ' ' && prevTrimmed[pStart-1] != '\t' && prevTrimmed[pStart-1] != '[' {
+		pStart--
+	}
+	prevTok := prevTrimmed[pStart:]
+
+	nEnd := 0
+	for nEnd < len(nextTrimmedLeft) && nextTrimmedLeft[nEnd] != ' ' && nextTrimmedLeft[nEnd] != '\t' && nextTrimmedLeft[nEnd] != ']' {
+		nEnd++
+	}
+	nextTok := nextTrimmedLeft[:nEnd]
+
+	if prevTok == "" || nextTok == "" {
+		return false
+	}
+
+	if strings.ContainsRune(prevTok, '.') && strings.ContainsRune(nextTok, '.') &&
+		isIPv4Fragment(prevTok, false) && isIPv4Fragment(nextTok, true) &&
+		strings.Count(prevTok, ".")+strings.Count(nextTok, ".") == 3 {
+		return true
+	}
+
+	if strings.ContainsRune(prevTok, ':') && strings.ContainsRune(nextTok, ':') &&
+		startsWithIPv6Continuation(prevTok) && startsWithIPv6Continuation(nextTok) {
+		return true
+	}
+
+	return false
+}
+
+func isIPv4Fragment(tok string, allowPrefixLen bool) bool {
+	if tok == "" {
+		return false
+	}
+	seenSlash := false
+	for i := 0; i < len(tok); i++ {
+		c := tok[i]
+		if c >= '0' && c <= '9' {
+			continue
+		}
+		if c == '.' && !seenSlash {
+			continue
+		}
+		if c == '/' && allowPrefixLen && !seenSlash {
+			seenSlash = true
+			continue
+		}
+		return false
+	}
+	return true
+}
+
 // parseWrappedSRLHeaderAt checks whether row endRow is a complete "--{ ... }--[ ... ]--"
 // header line or the final line of a soft-wrapped multi-line SR Linux header (up to 4 lines).
-func parseWrappedSRLHeaderAt(lines []string, endRow int) (hdr srlHeaderInfo, startRow int, ok bool) {
+func parseWrappedSRLHeaderAt(lines []string, endRow int, paneWidth int) (hdr srlHeaderInfo, startRow int, ok bool) {
 	if endRow < 0 || endRow >= len(lines) {
 		return srlHeaderInfo{}, -1, false
 	}
@@ -334,7 +515,7 @@ func parseWrappedSRLHeaderAt(lines []string, endRow int) (hdr srlHeaderInfo, sta
 			break
 		}
 		parts = append([]string{raw}, parts...)
-		joined := joinWrappedHeaderLines(parts)
+		joined := joinWrappedHeaderLinesWithWidth(parts, paneWidth)
 		if h, match := parseSRLHeader(joined); match {
 			return h, r, true
 		}
@@ -344,13 +525,13 @@ func parseWrappedSRLHeaderAt(lines []string, endRow int) (hdr srlHeaderInfo, sta
 
 // findHeaderDirectlyAbove scans up to 3 lines above cmdRow for a "--{ ... }--[ ... ]--" header
 // (including soft-wrapped multi-line headers), stopping if another command prompt is encountered.
-func findHeaderDirectlyAbove(lines []string, cmdRow int) (srlHeaderInfo, bool) {
+func findHeaderDirectlyAbove(lines []string, cmdRow int, paneWidth int) (srlHeaderInfo, bool) {
 	for r := cmdRow - 1; r >= 0 && r >= cmdRow-3; r-- {
 		raw := StripANSI(lines[r])
 		if strings.TrimSpace(raw) == "" {
 			continue
 		}
-		if hdr, _, ok := parseWrappedSRLHeaderAt(lines, r); ok {
+		if hdr, _, ok := parseWrappedSRLHeaderAt(lines, r, paneWidth); ok {
 			return hdr, true
 		}
 		if _, _, _, _, ok := parseSRLCmdPrompt(raw); ok {
@@ -362,7 +543,7 @@ func findHeaderDirectlyAbove(lines []string, cmdRow int) (srlHeaderInfo, bool) {
 
 // findEnclosingPrompt scans upward from startRow to locate the nearest SR Linux
 // prompt header (including soft-wrapped headers) and optional "A:[user@]host#" line.
-func findEnclosingPrompt(lines []string, startRow int) (hdr srlHeaderInfo, slot, user, host string, ok bool) {
+func findEnclosingPrompt(lines []string, startRow int, paneWidth int) (hdr srlHeaderInfo, slot, user, host string, ok bool) {
 	if startRow >= len(lines) {
 		startRow = len(lines) - 1
 	}
@@ -375,13 +556,13 @@ func findEnclosingPrompt(lines []string, startRow int) (hdr srlHeaderInfo, slot,
 				user = u
 				host = h
 				foundHost = true
-				if hInfo, hOk := findHeaderDirectlyAbove(lines, r); hOk {
+				if hInfo, hOk := findHeaderDirectlyAbove(lines, r, paneWidth); hOk {
 					return hInfo, slot, user, host, true
 				}
 				continue
 			}
 		}
-		if hInfo, _, hOk := parseWrappedSRLHeaderAt(lines, r); hOk {
+		if hInfo, _, hOk := parseWrappedSRLHeaderAt(lines, r, paneWidth); hOk {
 			return hInfo, slot, user, host, true
 		}
 	}

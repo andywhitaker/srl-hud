@@ -905,6 +905,342 @@ func TestResolveClickedLine_ShowAndPrompt(t *testing.T) {
 	})
 }
 
+func TestParsePromptAndLine_SoftWrappedMidToken(t *testing.T) {
+	tests := []struct {
+		name           string
+		lines          []string
+		cursorRow      int
+		paneWidth      int
+		wantPromptPath []string
+		wantActivePath []string
+		wantRawPrompt  string
+	}{
+		{
+			name: "live 86-col capture mid-IPv4 wrap (paneWidth=0 heuristic)",
+			lines: []string{
+				"--{ candidate shared default }--[ network-instance vrf-cust protocols bgp neighbor 192",
+				".168.100.2 ]--",
+				"A:root@leaf1# peer-group ",
+			},
+			cursorRow:      2,
+			paneWidth:      0,
+			wantPromptPath: []string{"network-instance", "vrf-cust", "protocols", "bgp", "neighbor", "192.168.100.2"},
+			wantActivePath: []string{"network-instance", "vrf-cust", "protocols", "bgp", "neighbor", "192.168.100.2", "peer-group"},
+			wantRawPrompt:  "--{ candidate shared default }--[ network-instance vrf-cust protocols bgp neighbor 192.168.100.2 ]--",
+		},
+		{
+			name: "live 86-col capture mid-IPv4 wrap (paneWidth=86 exact)",
+			lines: []string{
+				"--{ candidate shared default }--[ network-instance vrf-cust protocols bgp neighbor 192",
+				".168.100.2 ]--",
+				"A:root@leaf1# peer-group ",
+			},
+			cursorRow:      2,
+			paneWidth:      86,
+			wantPromptPath: []string{"network-instance", "vrf-cust", "protocols", "bgp", "neighbor", "192.168.100.2"},
+			wantActivePath: []string{"network-instance", "vrf-cust", "protocols", "bgp", "neighbor", "192.168.100.2", "peer-group"},
+			wantRawPrompt:  "--{ candidate shared default }--[ network-instance vrf-cust protocols bgp neighbor 192.168.100.2 ]--",
+		},
+		{
+			name: "mid-IPv4 wrap with trailing dot on first line",
+			lines: []string{
+				"--{ candidate shared default }--[ network-instance vrf-cust protocols bgp neighbor 192.",
+				"168.100.2 ]--",
+				"A:root@leaf1# ",
+			},
+			cursorRow:      2,
+			paneWidth:      0,
+			wantPromptPath: []string{"network-instance", "vrf-cust", "protocols", "bgp", "neighbor", "192.168.100.2"},
+			wantActivePath: []string{"network-instance", "vrf-cust", "protocols", "bgp", "neighbor", "192.168.100.2"},
+		},
+		{
+			name: "mid-IPv4 wrap inside octet without dot at edge (paneWidth=0)",
+			lines: []string{
+				"--{ candidate shared default }--[ network-instance vrf-cust protocols bgp neighbor 192.168.1",
+				"00.2 ]--",
+				"A:root@leaf1# ",
+			},
+			cursorRow:      2,
+			paneWidth:      0,
+			wantPromptPath: []string{"network-instance", "vrf-cust", "protocols", "bgp", "neighbor", "192.168.100.2"},
+			wantActivePath: []string{"network-instance", "vrf-cust", "protocols", "bgp", "neighbor", "192.168.100.2"},
+		},
+		{
+			name: "mid-IPv6 wrap with trailing colon",
+			lines: []string{
+				"--{ candidate shared default }--[ network-instance vrf-cust protocols bgp neighbor 2001:db8:",
+				"1::1 ]--",
+				"A:root@leaf1# ",
+			},
+			cursorRow:      2,
+			paneWidth:      0,
+			wantPromptPath: []string{"network-instance", "vrf-cust", "protocols", "bgp", "neighbor", "2001:db8:1::1"},
+			wantActivePath: []string{"network-instance", "vrf-cust", "protocols", "bgp", "neighbor", "2001:db8:1::1"},
+		},
+		{
+			name: "mid-IPv6 wrap with leading colon",
+			lines: []string{
+				"--{ candidate shared default }--[ network-instance vrf-cust protocols bgp neighbor 2001:db8",
+				":1::1 ]--",
+				"A:root@leaf1# ",
+			},
+			cursorRow:      2,
+			paneWidth:      0,
+			wantPromptPath: []string{"network-instance", "vrf-cust", "protocols", "bgp", "neighbor", "2001:db8:1::1"},
+			wantActivePath: []string{"network-instance", "vrf-cust", "protocols", "bgp", "neighbor", "2001:db8:1::1"},
+		},
+		{
+			name: "mid-IPv6 wrap after double colon continues address",
+			lines: []string{
+				"--{ candidate shared default }--[ network-instance vrf-cust protocols bgp neighbor 2001:db8::",
+				"1 ]--",
+				"A:root@leaf1# ",
+			},
+			cursorRow:      2,
+			paneWidth:      0,
+			wantPromptPath: []string{"network-instance", "vrf-cust", "protocols", "bgp", "neighbor", "2001:db8::1"},
+			wantActivePath: []string{"network-instance", "vrf-cust", "protocols", "bgp", "neighbor", "2001:db8::1"},
+		},
+		{
+			name: "complete IPv6 address ending in double colon followed by child container preserves space",
+			lines: []string{
+				"--{ candidate shared default }--[ network-instance vrf-cust protocols bgp neighbor 2001:db8::",
+				"transport ]--",
+				"A:root@leaf1# ",
+			},
+			cursorRow:      2,
+			paneWidth:      0,
+			wantPromptPath: []string{"network-instance", "vrf-cust", "protocols", "bgp", "neighbor", "2001:db8::", "transport"},
+			wantActivePath: []string{"network-instance", "vrf-cust", "protocols", "bgp", "neighbor", "2001:db8::", "transport"},
+		},
+		{
+			name: "mid-interface wrap with trailing slash (ethernet-1/ + 1)",
+			lines: []string{
+				"--{ candidate shared default }--[ interface ethernet-1/",
+				"1 ]--",
+				"A:root@leaf1# ",
+			},
+			cursorRow:      2,
+			paneWidth:      0,
+			wantPromptPath: []string{"interface", "ethernet-1/1"},
+			wantActivePath: []string{"interface", "ethernet-1/1"},
+		},
+		{
+			name: "mid-interface wrap with leading slash (ethernet-1 + /1.0)",
+			lines: []string{
+				"--{ candidate shared default }--[ network-instance vrf-cust interface ethernet-1",
+				"/1.0 ]--",
+				"A:root@leaf1# ",
+			},
+			cursorRow:      2,
+			paneWidth:      0,
+			wantPromptPath: []string{"network-instance", "vrf-cust", "interface", "ethernet-1/1.0"},
+			wantActivePath: []string{"network-instance", "vrf-cust", "interface", "ethernet-1/1.0"},
+		},
+		{
+			name: "mid-subinterface wrap with trailing dot (ethernet-1/3. + 100)",
+			lines: []string{
+				"--{ candidate shared default }--[ network-instance vrf-cust interface ethernet-1/3.",
+				"100 ]--",
+				"A:root@leaf1# ",
+			},
+			cursorRow:      2,
+			paneWidth:      0,
+			wantPromptPath: []string{"network-instance", "vrf-cust", "interface", "ethernet-1/3.100"},
+			wantActivePath: []string{"network-instance", "vrf-cust", "interface", "ethernet-1/3.100"},
+		},
+		{
+			name: "standalone root slash wrap preserves space",
+			lines: []string{
+				"--{ running }--[ /",
+				"network-instance default ]--",
+				"A:root@leaf1# ",
+			},
+			cursorRow:      2,
+			paneWidth:      0,
+			wantPromptPath: []string{"network-instance", "default"},
+			wantActivePath: []string{"network-instance", "default"},
+			wantRawPrompt:  "--{ running }--[ / network-instance default ]--",
+		},
+		{
+			name: "mid-word hyphen wrap (network-instance vrf- + cust) without paneWidth",
+			lines: []string{
+				"--{ candidate shared default }--[ network-instance vrf-",
+				"cust ]--",
+				"A:root@leaf1# ",
+			},
+			cursorRow:      2,
+			paneWidth:      0,
+			wantPromptPath: []string{"network-instance", "vrf-cust"},
+			wantActivePath: []string{"network-instance", "vrf-cust"},
+		},
+		{
+			name: "mid-word wrap at exact paneWidth (group SPI + NES)",
+			lines: []string{
+				"--{ candidate shared default }--[ network-instance default protocols bgp group SPI",
+				"NES ]--",
+				"A:root@leaf1# ",
+			},
+			cursorRow:      2,
+			paneWidth:      len("--{ candidate shared default }--[ network-instance default protocols bgp group SPI"),
+			wantPromptPath: []string{"network-instance", "default", "protocols", "bgp", "group", "SPINES"},
+			wantActivePath: []string{"network-instance", "default", "protocols", "bgp", "group", "SPINES"},
+			wantRawPrompt:  "--{ candidate shared default }--[ network-instance default protocols bgp group SPINES ]--",
+		},
+		{
+			name: "space-boundary wrap before ]-- at exact paneWidth",
+			lines: []string{
+				"--{ candidate shared default }--[ network-instance default protocols bgp group SPINES",
+				"]--",
+				"A:root@leaf1# ",
+			},
+			cursorRow:      2,
+			paneWidth:      len("--{ candidate shared default }--[ network-instance default protocols bgp group SPINES"),
+			wantPromptPath: []string{"network-instance", "default", "protocols", "bgp", "group", "SPINES"},
+			wantActivePath: []string{"network-instance", "default", "protocols", "bgp", "group", "SPINES"},
+			wantRawPrompt:  "--{ candidate shared default }--[ network-instance default protocols bgp group SPINES ]--",
+		},
+		{
+			name: "space-boundary wrap where trimmed line is shorter than paneWidth",
+			lines: []string{
+				"--{ candidate shared default }--[ network-instance default protocols bgp",
+				"group SPINES ]--",
+				"A:root@leaf1# ",
+			},
+			cursorRow:      2,
+			paneWidth:      len("--{ candidate shared default }--[ network-instance default protocols bgp") + 1,
+			wantPromptPath: []string{"network-instance", "default", "protocols", "bgp", "group", "SPINES"},
+			wantActivePath: []string{"network-instance", "default", "protocols", "bgp", "group", "SPINES"},
+		},
+		{
+			name: "space-boundary wrap with untrimmed trailing space at paneWidth",
+			lines: []string{
+				"--{ candidate shared default }--[ network-instance default protocols bgp ",
+				"group SPINES ]--                                                         ",
+				"A:root@leaf1# ",
+			},
+			cursorRow:      2,
+			paneWidth:      len("--{ candidate shared default }--[ network-instance default protocols bgp "),
+			wantPromptPath: []string{"network-instance", "default", "protocols", "bgp", "group", "SPINES"},
+			wantActivePath: []string{"network-instance", "default", "protocols", "bgp", "group", "SPINES"},
+			wantRawPrompt:  "--{ candidate shared default }--[ network-instance default protocols bgp group SPINES ]--",
+		},
+		{
+			name: "space-boundary wrap when token ended at paneWidth and space wrapped to col 0 of next row",
+			lines: []string{
+				"--{ candidate shared default }--[ network-instance default protocols bgp",
+				" group SPINES ]--",
+				"A:root@leaf1# ",
+			},
+			cursorRow:      2,
+			paneWidth:      len("--{ candidate shared default }--[ network-instance default protocols bgp"),
+			wantPromptPath: []string{"network-instance", "default", "protocols", "bgp", "group", "SPINES"},
+			wantActivePath: []string{"network-instance", "default", "protocols", "bgp", "group", "SPINES"},
+			wantRawPrompt:  "--{ candidate shared default }--[ network-instance default protocols bgp group SPINES ]--",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var got model.CLIContext
+			if tc.paneWidth > 0 {
+				got = ParsePromptAndLineWithWidth(tc.lines, tc.cursorRow, tc.paneWidth)
+			} else {
+				got = ParsePromptAndLine(tc.lines, tc.cursorRow)
+			}
+			if got.Mode != model.CLIModeCLI {
+				t.Fatalf("Mode = %q, want %q", got.Mode, model.CLIModeCLI)
+			}
+			if !reflect.DeepEqual(got.PromptPath, tc.wantPromptPath) {
+				t.Errorf("PromptPath = %#v, want %#v (RawPromptLine=%q)", got.PromptPath, tc.wantPromptPath, got.RawPromptLine)
+			}
+			if !reflect.DeepEqual(got.ActivePath, tc.wantActivePath) {
+				t.Errorf("ActivePath = %#v, want %#v", got.ActivePath, tc.wantActivePath)
+			}
+			if tc.wantRawPrompt != "" && got.RawPromptLine != tc.wantRawPrompt {
+				t.Errorf("RawPromptLine = %q, want %q", got.RawPromptLine, tc.wantRawPrompt)
+			}
+		})
+	}
+}
+
+func TestResolveClickedLine_SoftWrappedMidTokenHeader(t *testing.T) {
+	schema := newMockSchema()
+
+	t.Run("click header and info block under mid-IPv4 wrapped header", func(t *testing.T) {
+		lines := []string{
+			"--{ candidate shared default }--[ network-instance vrf-cust protocols bgp neighbor 192",
+			".168.100.2 ]--",
+			"A:root@leaf1# info",
+			"    peer-group SPINES",
+		}
+
+		// Click row 0 of wrapped header.
+		gotHdr0 := ResolveClickedLine(lines, 0, strings.Index(lines[0], "neighbor")+2, model.CLIContext{}, schema)
+		if gotHdr0.Source != model.ClickSourcePrompt {
+			t.Fatalf("row 0 Source = %q, want prompt", gotHdr0.Source)
+		}
+		if gotHdr0.SchemaPath != "/network-instance/protocols/bgp/neighbor" {
+			t.Errorf("row 0 SchemaPath = %q, want /network-instance/protocols/bgp/neighbor", gotHdr0.SchemaPath)
+		}
+		if gotHdr0.ReconstructedPath != "/network-instance vrf-cust protocols bgp neighbor 192.168.100.2" {
+			t.Errorf("row 0 ReconstructedPath = %q", gotHdr0.ReconstructedPath)
+		}
+		if gotHdr0.KeyValues["neighbor"] != "192.168.100.2" {
+			t.Errorf("row 0 KeyValues = %#v", gotHdr0.KeyValues)
+		}
+
+		// Click row 1 of wrapped header (".168.100.2 ]--").
+		gotHdr1 := ResolveClickedLine(lines, 1, 3, model.CLIContext{}, schema)
+		if gotHdr1.SchemaPath != "/network-instance/protocols/bgp/neighbor" {
+			t.Errorf("row 1 SchemaPath = %q, want /network-instance/protocols/bgp/neighbor", gotHdr1.SchemaPath)
+		}
+		if gotHdr1.ReconstructedPath != "/network-instance vrf-cust protocols bgp neighbor 192.168.100.2" {
+			t.Errorf("row 1 ReconstructedPath = %q", gotHdr1.ReconstructedPath)
+		}
+
+		// Click leaf in info block below wrapped header.
+		col := strings.Index(lines[3], "SPINES") + 2
+		gotLeaf := ResolveClickedLine(lines, 3, col, model.CLIContext{}, schema)
+		if gotLeaf.Source != model.ClickSourceInfoBlock {
+			t.Fatalf("leaf Source = %q, want info-block", gotLeaf.Source)
+		}
+		if gotLeaf.SchemaPath != "/network-instance/protocols/bgp/neighbor/peer-group" {
+			t.Errorf("leaf SchemaPath = %q, want /network-instance/protocols/bgp/neighbor/peer-group", gotLeaf.SchemaPath)
+		}
+		if gotLeaf.ReconstructedPath != "/network-instance vrf-cust protocols bgp neighbor 192.168.100.2 peer-group" {
+			t.Errorf("leaf ReconstructedPath = %q", gotLeaf.ReconstructedPath)
+		}
+		if gotLeaf.KeyValues["network-instance"] != "vrf-cust" || gotLeaf.KeyValues["neighbor"] != "192.168.100.2" {
+			t.Errorf("leaf KeyValues = %#v", gotLeaf.KeyValues)
+		}
+		if gotLeaf.ReferencedValue != "SPINES" {
+			t.Errorf("leaf ReferencedValue = %q, want SPINES", gotLeaf.ReferencedValue)
+		}
+	})
+
+	t.Run("click with paneWidth resolves mid-word wrapped header", func(t *testing.T) {
+		line0 := "--{ candidate shared default }--[ network-instance default protocols bgp group SPI"
+		lines := []string{
+			line0,
+			"NES ]--",
+			"A:root@leaf1# info",
+			"    import-policy [ IMPORT-SPINE ]",
+		}
+		col := strings.Index(lines[3], "IMPORT-SPINE") + 2
+		got := ResolveClickedLineWithWidth(lines, 3, col, len(line0), model.CLIContext{}, schema)
+		if got.SchemaPath != "/network-instance/protocols/bgp/group/import-policy" {
+			t.Errorf("SchemaPath = %q, want /network-instance/protocols/bgp/group/import-policy", got.SchemaPath)
+		}
+		if got.ReconstructedPath != "/network-instance default protocols bgp group SPINES import-policy" {
+			t.Errorf("ReconstructedPath = %q", got.ReconstructedPath)
+		}
+		if got.KeyValues["group"] != "SPINES" {
+			t.Errorf("KeyValues = %#v", got.KeyValues)
+		}
+	})
+}
+
 func TestExtractWordAtAndStripANSI(t *testing.T) {
 	colored := "\x1b[36m  import-policy\x1b[0m [ \x1b[1;33mIMPORT-SPINE\x1b[0m ]"
 	stripped := StripANSI(colored)

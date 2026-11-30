@@ -917,8 +917,13 @@ def render_emulator_to_html(emu: TerminalEmulator, title: str) -> str:
 class LiveSrlHudSession:
     """Drives a real srl-hud PTY inside clab-srl-hud-leaf1 at 140x40."""
 
-    def __init__(self, container: str = "clab-srl-hud-leaf1"):
+    def __init__(
+        self,
+        container: str = "clab-srl-hud-leaf1",
+        with_creds: bool = True,
+    ):
         self.container = container
+        self.with_creds = with_creds
         self.master_fd: Optional[int] = None
         self.proc: Optional[subprocess.Popen] = None
         self.emu = TerminalEmulator(COLS, ROWS, respond_cb=self._write_raw)
@@ -945,13 +950,18 @@ class LiveSrlHudSession:
             "-e",
             "COLORTERM=truecolor",
             "-e",
-            "SRL_HUD_USER=admin",
-            "-e",
-            "SRL_HUD_PASS=NokiaSrl1!",
-            "-e",
             f"COLUMNS={COLS}",
             "-e",
             f"LINES={ROWS}",
+        ]
+        if self.with_creds:
+            cmd += [
+                "-e",
+                f"SRL_HUD_USER={os.environ.get('SRL_HUD_USER', 'admin')}",
+                "-e",
+                f"SRL_HUD_PASS={os.environ.get('SRL_HUD_PASS', 'NokiaSrl1!')}",
+            ]
+        cmd += [
             self.container,
             "/usr/local/bin/srl-hud",
         ]
@@ -1077,7 +1087,8 @@ class BrowserRenderer:
 
     def __enter__(self) -> "BrowserRenderer":
         self._pw = sync_playwright().start()
-        self._browser = self._pw.chromium.launch()
+        clean_env = {k: v for k, v in os.environ.items() if k != "DISPLAY"}
+        self._browser = self._pw.chromium.launch(env=clean_env)
         ctx = self._browser.new_context(
             viewport={"width": 1600, "height": 1100},
             device_scale_factor=2,
@@ -1096,9 +1107,12 @@ class BrowserRenderer:
         out_path.parent.mkdir(parents=True, exist_ok=True)
         html_doc = render_emulator_to_html(emu, title=title)
         self._page.set_content(html_doc, wait_until="load")
-        # Screenshot the body wrapper so every single image has identical pixel geometry
-        loc = self._page.locator("body")
-        loc.screenshot(path=str(out_path))
+        # Screenshot the body wrapper with exact clip geometry (avoids scroll-stability hangs)
+        box = self._page.locator("body").bounding_box()
+        if box:
+            self._page.screenshot(path=str(out_path), clip=box, animations="disabled")
+        else:
+            self._page.screenshot(path=str(out_path), animations="disabled")
 
 
 def dump_screen_debug(emu: TerminalEmulator, label: str) -> None:
@@ -1125,8 +1139,13 @@ def capture_test_screenshot(out_path: Path) -> None:
         sess.close()
 
 
-def capture_all_screenshots(out_dir: Path, copy_dir: Optional[Path] = None) -> List[Path]:
-    """Phase 2: capture all 6 crisp 140x40 showcase screenshots from live leaf1."""
+def capture_all_screenshots(
+    out_dir: Path,
+    copy_dir: Optional[Path] = None,
+    shots: Optional[set[str]] = None,
+) -> List[Path]:
+    """Capture crisp 140x40 showcase screenshots from live leaf1 (shots 01..09)."""
+    selected = shots if shots else {"01", "02", "03", "04", "05", "06", "07", "08", "09"}
     saved: List[Path] = []
     out_dir.mkdir(parents=True, exist_ok=True)
     if copy_dir is not None:
@@ -1141,137 +1160,205 @@ def capture_all_screenshots(out_dir: Path, copy_dir: Optional[Path] = None) -> L
         print(f"[ok] Captured {filename} -> {dest}")
 
     with BrowserRenderer() as br:
+        need_auth_session = bool(selected & {"01", "02", "03", "04", "05", "06", "07", "08"})
+        if need_auth_session:
+            sess = LiveSrlHudSession(with_creds=True)
+            try:
+                sess.start()
+                assert sess.wait_for("leaf1#", timeout=15.0, settle=0.9)
+
+                # --------------------------------------------------------------
+                # Shot 1: 01-cli-overview.png
+                # --------------------------------------------------------------
+                if "01" in selected:
+                    sess.send("info from state system information version\r", delay_after=1.0)
+                    sess.wait_for("v26.", timeout=6.0, settle=0.6)
+                    sess.send("enter candidate\r", delay_after=0.9)
+                    sess.wait_for("candidate", timeout=6.0, settle=0.8)
+                    save_shot(
+                        br,
+                        sess.emu,
+                        "01-cli-overview.png",
+                        "srl-hud — admin@leaf1 — Context Overview HUD",
+                    )
+                elif selected & {"02", "03", "04"}:
+                    sess.send("enter candidate\r", delay_after=0.9)
+                    sess.wait_for("candidate", timeout=6.0, settle=0.6)
+
+                # --------------------------------------------------------------
+                # Shot 2: 02-interfaces-hud.png
+                # --------------------------------------------------------------
+                if "02" in selected:
+                    sess.send("network-instance vrf-cust\r", delay_after=0.8)
+                    sess.wait_for("vrf-cust", timeout=6.0, settle=0.5)
+                    sess.send_slow("interface ")
+                    sess.wait_for("[FREE]", timeout=8.0, settle=0.8, exclude="Loading")
+                    save_shot(
+                        br,
+                        sess.emu,
+                        "02-interfaces-hud.png",
+                        "srl-hud — admin@leaf1 — Contextual Interfaces HUD",
+                    )
+                    sess.send("\x15", delay_after=0.3)
+                    sess.send("/\r", delay_after=0.6)
+
+                # --------------------------------------------------------------
+                # Shot 3: 03-routing-policy-peek.png
+                # --------------------------------------------------------------
+                if "03" in selected:
+                    sess.send(
+                        "network-instance default protocols bgp group SPINES\r",
+                        delay_after=0.8,
+                    )
+                    sess.wait_for("group SPINES", timeout=6.0, settle=0.5)
+                    sess.send_slow("import-policy ")
+                    sess.wait_for("IMPORT-SPINE", timeout=8.0, settle=0.6, exclude="Loading")
+                    sess.send("\x1d", delay_after=0.25)  # Ctrl+]
+                    for _ in range(3):
+                        sess.send("\x1b[B", delay_after=0.25)  # Down arrow
+                    sess.wait_for("FABRIC-UNDERLAY", timeout=8.0, settle=0.8, exclude="Loading")
+                    sess.send("\x1b", delay_after=0.35)  # Esc back to CLI focus
+                    save_shot(
+                        br,
+                        sess.emu,
+                        "03-routing-policy-peek.png",
+                        "srl-hud — admin@leaf1 — Routing Policy & Prefix-Set Peek",
+                    )
+                    sess.send("\x15", delay_after=0.3)
+                    sess.send("/\r", delay_after=0.6)
+
+                # --------------------------------------------------------------
+                # Shot 4: 04-scoped-leafref-object-preview.png
+                # network-instance vrf-cust protocols bgp neighbor 192.168.100.2 -> typing `peer-group `
+                # --------------------------------------------------------------
+                if "04" in selected:
+                    sess.send(
+                        "network-instance vrf-cust protocols bgp neighbor 192.168.100.2\r",
+                        delay_after=0.8,
+                    )
+                    sess.wait_for("192.168.100.2", timeout=6.0, settle=0.5)
+                    sess.send_slow("peer-group ")
+                    sess.wait_for("CUST-PEERS", timeout=8.0, settle=1.0, exclude="Loading")
+                    save_shot(
+                        br,
+                        sess.emu,
+                        "04-scoped-leafref-object-preview.png",
+                        "srl-hud — admin@leaf1 — Scoped Leafref & Live Object Preview",
+                    )
+                    sess.send("\x15", delay_after=0.3)
+
+                if selected & {"01", "02", "03", "04"} and selected & {"05", "06", "07", "08"}:
+                    sess.send("discard now\r", delay_after=0.5)
+                    sess.send("exit all\r", delay_after=0.6)
+                    sess.send("\x0c", delay_after=0.4)  # Ctrl+L clean screen
+
+                # --------------------------------------------------------------
+                # Shot 5: 05-yang-xray-click.png
+                # --------------------------------------------------------------
+                if "05" in selected:
+                    sess.send("info interface ethernet-1/1\r", delay_after=1.0)
+                    sess.wait_for("Uplink to spine1", timeout=6.0, settle=0.7)
+                    pos = sess.emu.find_text('description "Uplink to spine1"', max_col=82)
+                    if pos is None:
+                        pos = sess.emu.find_text("address 10.0.1.1/31", max_col=82)
+                    if pos is None:
+                        dump_screen_debug(sess.emu, "shot5-target-not-found")
+                        raise RuntimeError("Could not locate clickable line for Shot 5")
+                    row_0, col_0 = pos
+                    sess.send_click(col_0 + 2, row_0, delay_after=1.2)
+                    sess.wait_for("gNMI", timeout=8.0, settle=0.8, exclude="Loading")
+                    save_shot(
+                        br,
+                        sess.emu,
+                        "05-yang-xray-click.png",
+                        "srl-hud — admin@leaf1 — Click-to-Inspect YANG X-Ray",
+                    )
+
+                # --------------------------------------------------------------
+                # Shot 7: 07-live-interface-subscribe.png
+                # Realtime gNMI Subscribe Live Interface + LLDP + stats card
+                # --------------------------------------------------------------
+                if "07" in selected:
+                    # Ensure HUD is on Context tab and screen is tidy
+                    sess.send("exit all\r", delay_after=0.5)
+                    sess.send("\x0c", delay_after=0.4)
+                    sess.send("interface ethernet-1/1\r", delay_after=0.8)
+                    assert sess.wait_for("LIVE INTERFACE", timeout=8.0, settle=1.0)
+                    sess.send("info\r", delay_after=0.9)
+                    sess.wait_for("Uplink to spine1", timeout=6.0, settle=0.9)
+                    # Wait for live subscribe badge to be settled
+                    sess.wait_for("● LIVE", timeout=6.0, settle=0.6)
+                    save_shot(
+                        br,
+                        sess.emu,
+                        "07-live-interface-subscribe.png",
+                        "srl-hud — admin@leaf1 — Realtime gNMI Subscribe Live Interface",
+                    )
+
+                # --------------------------------------------------------------
+                # Shot 8: 08-live-bgp-subscribe.png
+                # Realtime gNMI Subscribe Live BGP Neighbor Table card
+                # --------------------------------------------------------------
+                if "08" in selected:
+                    sess.send("/\r", delay_after=0.5)
+                    sess.send("\x0c", delay_after=0.4)
+                    sess.send("network-instance default protocols bgp\r", delay_after=0.8)
+                    assert sess.wait_for("LIVE BGP", timeout=8.0, settle=1.0)
+                    sess.send("info group SPINES\r", delay_after=0.9)
+                    sess.wait_for("IMPORT-SPINE", timeout=6.0, settle=0.9)
+                    sess.wait_for("● LIVE", timeout=6.0, settle=0.6)
+                    save_shot(
+                        br,
+                        sess.emu,
+                        "08-live-bgp-subscribe.png",
+                        "srl-hud — admin@leaf1 — Realtime gNMI Subscribe Live BGP Neighbors",
+                    )
+
+                # --------------------------------------------------------------
+                # Shot 6: 06-hud-collapsed.png
+                # (Run after 07/08 so HUD stays open for them!)
+                # --------------------------------------------------------------
+                if "06" in selected:
+                    sess.send("exit all\r", delay_after=0.5)
+                    sess.send("\x1bOQ", delay_after=0.7)  # F2
+                    sess.send("\x0c", delay_after=0.4)
+                    sess.send("show network-instance summary\r", delay_after=1.0)
+                    sess.wait_for("vrf-cust", timeout=6.0, settle=0.7)
+                    save_shot(
+                        br,
+                        sess.emu,
+                        "06-hud-collapsed.png",
+                        "srl-hud — admin@leaf1 — Collapsed HUD (Full-Width sr_cli)",
+                    )
+            finally:
+                sess.close()
+
         # ------------------------------------------------------------------
-        # Shot 1: 01-cli-overview.png
-        # Startup / Normal sr_cli alongside Context Overview HUD
+        # Shot 9: 09-f4-auth-modal.png
+        # One-key F4 In-TUI masked gNMI login modal launched from YANG-only mode
         # ------------------------------------------------------------------
-        sess = LiveSrlHudSession()
-        try:
-            sess.start()
-            assert sess.wait_for("leaf1#", timeout=15.0, settle=0.9)
-            sess.send("info from state system information version\r", delay_after=1.0)
-            sess.wait_for("v26.", timeout=6.0, settle=0.6)
-            sess.send("enter candidate\r", delay_after=0.9)
-            sess.wait_for("candidate", timeout=6.0, settle=0.8)
-            save_shot(
-                br,
-                sess.emu,
-                "01-cli-overview.png",
-                "srl-hud — admin@leaf1 — Context Overview HUD",
-            )
-
-            # ------------------------------------------------------------------
-            # Shot 2: 02-interfaces-hud.png
-            # network-instance vrf-cust -> typing `interface `
-            # ------------------------------------------------------------------
-            sess.send("network-instance vrf-cust\r", delay_after=0.8)
-            sess.wait_for("vrf-cust", timeout=6.0, settle=0.5)
-            sess.send_slow("interface ")
-            sess.wait_for("[FREE]", timeout=8.0, settle=0.8, exclude="Loading")
-            save_shot(
-                br,
-                sess.emu,
-                "02-interfaces-hud.png",
-                "srl-hud — admin@leaf1 — Contextual Interfaces HUD",
-            )
-
-            # Clear line, go back to root
-            sess.send("\x15", delay_after=0.3)  # Ctrl+U
-            sess.send("/\r", delay_after=0.6)
-
-            # ------------------------------------------------------------------
-            # Shot 3: 03-routing-policy-peek.png
-            # network-instance default protocols bgp group SPINES -> typing `import-policy `
-            # ------------------------------------------------------------------
-            sess.send(
-                "network-instance default protocols bgp group SPINES\r",
-                delay_after=0.8,
-            )
-            sess.wait_for("group SPINES", timeout=6.0, settle=0.5)
-            sess.send_slow("import-policy ")
-            sess.wait_for("IMPORT-SPINE", timeout=8.0, settle=0.6, exclude="Loading")
-            # Focus HUD (Ctrl+]) and move selection down 3 rows to highlight [4] IMPORT-SPINE
-            # so its statements and inline FABRIC-UNDERLAY prefix-set CIDRs expand live!
-            sess.send("\x1d", delay_after=0.25)  # Ctrl+]
-            for _ in range(3):
-                sess.send("\x1b[B", delay_after=0.25)  # Down arrow
-            sess.wait_for("FABRIC-UNDERLAY", timeout=8.0, settle=0.8, exclude="Loading")
-            sess.send("\x1b", delay_after=0.35)  # Esc back to CLI focus while keeping IMPORT-SPINE selected
-            save_shot(
-                br,
-                sess.emu,
-                "03-routing-policy-peek.png",
-                "srl-hud — admin@leaf1 — Routing Policy & Prefix-Set Peek",
-            )
-
-            # Clear line, go back to root
-            sess.send("\x15", delay_after=0.3)
-            sess.send("/\r", delay_after=0.6)
-
-            # ------------------------------------------------------------------
-            # Shot 4: 04-scoped-leafref-object-preview.png
-            # network-instance vrf-cust protocols bgp neighbor 192.168.100.2 -> typing `peer-group `
-            # ------------------------------------------------------------------
-            sess.send(
-                "network-instance vrf-cust protocols bgp neighbor 192.168.100.2\r",
-                delay_after=0.8,
-            )
-            sess.wait_for("192.168.100.2", timeout=6.0, settle=0.5)
-            sess.send_slow("peer-group ")
-            sess.wait_for("CUST-PEERS", timeout=8.0, settle=1.0, exclude="Loading")
-            save_shot(
-                br,
-                sess.emu,
-                "04-scoped-leafref-object-preview.png",
-                "srl-hud — admin@leaf1 — Scoped Leafref & Live Object Preview",
-            )
-
-            # Clear line, discard & return to running root cleanly for Shot 5
-            sess.send("\x15", delay_after=0.3)
-            sess.send("discard now\r", delay_after=0.5)
-            sess.send("exit all\r", delay_after=0.6)
-            sess.send("\x0c", delay_after=0.4)  # Ctrl+L clean screen
-
-            # ------------------------------------------------------------------
-            # Shot 5: 05-yang-xray-click.png
-            # info interface ethernet-1/1 -> click on a leaf line -> YANG X-Ray!
-            # ------------------------------------------------------------------
-            sess.send("info interface ethernet-1/1\r", delay_after=1.0)
-            sess.wait_for("Uplink to spine1", timeout=6.0, settle=0.7)
-            # Find `description "Uplink to spine1"` (or `ip-prefix` / `address 10.0.1.1/31`) in left pane
-            pos = sess.emu.find_text('description "Uplink to spine1"', max_col=82)
-            if pos is None:
-                pos = sess.emu.find_text("address 10.0.1.1/31", max_col=82)
-            if pos is None:
-                dump_screen_debug(sess.emu, "shot5-target-not-found")
-                raise RuntimeError("Could not locate clickable line for Shot 5")
-            row_0, col_0 = pos
-            # Click right on the keyword token
-            sess.send_click(col_0 + 2, row_0, delay_after=1.2)
-            sess.wait_for("gNMI", timeout=8.0, settle=0.8, exclude="Loading")
-            save_shot(
-                br,
-                sess.emu,
-                "05-yang-xray-click.png",
-                "srl-hud — admin@leaf1 — Click-to-Inspect YANG X-Ray",
-            )
-
-            # ------------------------------------------------------------------
-            # Shot 6: 06-hud-collapsed.png
-            # Press F2 to collapse HUD -> full-width native sr_cli + 1-line status bar
-            # ------------------------------------------------------------------
-            sess.send("\x1bOQ", delay_after=0.7)  # F2
-            sess.send("\x0c", delay_after=0.4)  # Clean redraw at full 140 cols
-            sess.send("show network-instance summary\r", delay_after=1.0)
-            sess.wait_for("vrf-cust", timeout=6.0, settle=0.7)
-            save_shot(
-                br,
-                sess.emu,
-                "06-hud-collapsed.png",
-                "srl-hud — admin@leaf1 — Collapsed HUD (Full-Width sr_cli)",
-            )
-        finally:
-            sess.close()
+        if "09" in selected:
+            sess_unauth = LiveSrlHudSession(with_creds=False)
+            try:
+                sess_unauth.start()
+                assert sess_unauth.wait_for("leaf1#", timeout=15.0, settle=0.9)
+                assert sess_unauth.wait_for("YANG-only", timeout=8.0, settle=0.5)
+                sess_unauth.send("\x1bOS", delay_after=0.6)  # F4
+                assert sess_unauth.wait_for("gNMI Login", timeout=6.0, settle=0.4)
+                # Populate Username ("admin") if blank, then Tab to Password and enter masked demo secret
+                if "Username: admin" not in "\n".join(sess_unauth.emu.plain_lines()):
+                    sess_unauth.send_slow("admin")
+                sess_unauth.send("\t", delay_after=0.25)
+                sess_unauth.send_slow("**********")
+                sess_unauth.wait_for("••••••••••", timeout=5.0, settle=0.6)
+                save_shot(
+                    br,
+                    sess_unauth.emu,
+                    "09-f4-auth-modal.png",
+                    "srl-hud — admin@leaf1 — F4 In-TUI gNMI Login Modal",
+                )
+            finally:
+                sess_unauth.close()
 
     return saved
 
@@ -1279,7 +1366,13 @@ def capture_all_screenshots(out_dir: Path, copy_dir: Optional[Path] = None) -> L
 def main() -> int:
     ap = argparse.ArgumentParser(description="Capture pixel-accurate srl-hud screenshots")
     ap.add_argument("--test", action="store_true", help="Capture 1 smoke-test screenshot")
-    ap.add_argument("--all", action="store_true", help="Capture all 6 showcase screenshots")
+    ap.add_argument("--all", action="store_true", help="Capture showcase screenshots")
+    ap.add_argument(
+        "--shots",
+        type=str,
+        default="",
+        help="Comma-separated shot IDs to capture with --all (e.g. 04,07,08,09)",
+    )
     ap.add_argument("--out", type=Path, help="Output PNG path for --test")
     ap.add_argument("--out-dir", type=Path, help="Primary output directory for --all")
     ap.add_argument("--copy-dir", type=Path, help="Secondary copy directory for --all")
@@ -1292,7 +1385,12 @@ def main() -> int:
     if args.all:
         if not args.out_dir:
             ap.error("--out-dir is required with --all")
-        capture_all_screenshots(args.out_dir, args.copy_dir)
+        shots = (
+            {s.strip().zfill(2) for s in args.shots.split(",") if s.strip()}
+            if args.shots
+            else None
+        )
+        capture_all_screenshots(args.out_dir, args.copy_dir, shots=shots)
         return 0
 
     ap.print_help()

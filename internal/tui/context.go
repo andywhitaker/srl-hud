@@ -101,6 +101,7 @@ type resolvedContext struct {
 	ViewKind      HUDViewKind
 	FilterToken   string
 	GNMIPath      string
+	WatchTarget   model.WatchTarget
 }
 
 // resolveActiveContext maps a parsed CLIContext against SchemaIndex to determine
@@ -162,6 +163,7 @@ func resolveActiveContext(cliCtx model.CLIContext, schema model.SchemaIndex) res
 	res.LeafRefTarget = leafRefTarget
 	res.ScopeKeys = computeLeafRefScopeKeys(res.SchemaPath, leafRefTarget, leafRefRawPath, norm.KeyValues)
 	res.ViewKind = classifyLeafRefView(leafRefTarget)
+	res.WatchTarget = detectWatchTarget(res.SchemaPath, norm.KeyValues)
 
 	// Determine live filter token (only when user is typing a value/key, NOT when typing the schema keyword itself).
 	if !cliCtx.TrailingSpace && cliCtx.CurrentToken != "" {

@@ -26,6 +26,7 @@ const (
 	DefaultCacheTTL = 3 * time.Second
 
 	defaultDiscoverTimeout = 3 * time.Second
+	connectVerifyTimeout   = 2 * time.Second
 )
 
 // defaultSocketGlob can be overridden in unit tests to point at a temporary directory.
@@ -46,6 +47,22 @@ type Config struct {
 // under /opt/srlinux/var/run/sr_grpc_server_* when SocketPath and Address are empty),
 // resolves credentials dynamically without hardcoded defaults, and verifies connectivity.
 func Discover(cfg Config) (*GNMIProvider, error) {
+	return discoverInternal(cfg, true, defaultDiscoverTimeout, false)
+}
+
+// ConnectWithCredentials connects to an SR Linux gNMI endpoint using explicit
+// in-memory credentials (for interactive login modals) without ever persisting
+// credentials to disk or falling back to environment/.netrc credentials.
+// It immediately verifies authentication and connectivity with a 2-second gNMI Get
+// on /system/information/version, closing the connection and returning a clean
+// user-friendly error on failure.
+func ConnectWithCredentials(cfg Config, username, password string) (*GNMIProvider, error) {
+	cfg.Username = strings.TrimSpace(username)
+	cfg.Password = password
+	return discoverInternal(cfg, false, connectVerifyTimeout, true)
+}
+
+func discoverInternal(cfg Config, allowEnvCreds bool, verifyTimeout time.Duration, friendlyErr bool) (*GNMIProvider, error) {
 	resolved := cfg
 	if resolved.CacheTTL <= 0 {
 		resolved.CacheTTL = DefaultCacheTTL
@@ -110,7 +127,10 @@ func Discover(cfg Config) (*GNMIProvider, error) {
 		dialOpts = append(dialOpts, grpc.WithTransportCredentials(insecure.NewCredentials()))
 	}
 
-	user, pass := resolveCredentials(resolved.Username, resolved.Password)
+	user, pass := resolved.Username, resolved.Password
+	if allowEnvCreds {
+		user, pass = resolveCredentials(resolved.Username, resolved.Password)
+	}
 
 	conn, err := grpc.NewClient(target, dialOpts...)
 	if err != nil {
@@ -127,12 +147,15 @@ func Discover(cfg Config) (*GNMIProvider, error) {
 		cache:       newTTLCache(resolved.CacheTTL),
 	}
 
-	probeCtx, cancel := context.WithTimeout(context.Background(), defaultDiscoverTimeout)
+	probeCtx, cancel := context.WithTimeout(context.Background(), verifyTimeout)
 	defer cancel()
 
-	if err := p.probe(probeCtx); err != nil {
-		_ = conn.Close()
-		return nil, err
+	if err := p.probeRaw(probeCtx); err != nil {
+		_ = p.Close()
+		if friendlyErr {
+			return nil, formatConnectError(backendName, err)
+		}
+		return nil, formatGNMIError(backendName, err)
 	}
 
 	p.connected.Store(true)
@@ -434,6 +457,51 @@ func tokenizeNetrcLine(line string) []string {
 		out = append(out, line[start:i])
 	}
 	return out
+}
+
+type wrappedGNMIError struct {
+	msg string
+	err error
+}
+
+func (e *wrappedGNMIError) Error() string { return e.msg }
+func (e *wrappedGNMIError) Unwrap() error { return e.err }
+
+// formatConnectError formats a clean, user-friendly login error for interactive
+// authentication modals while preserving the underlying gRPC error via Unwrap.
+func formatConnectError(backend string, err error) error {
+	if err == nil {
+		return nil
+	}
+	st, ok := status.FromError(err)
+	if !ok {
+		return &wrappedGNMIError{
+			msg: fmt.Sprintf("connection failed (%s): %v", backend, err),
+			err: err,
+		}
+	}
+	var msg string
+	switch st.Code() {
+	case codes.Unauthenticated:
+		if detail := strings.TrimSpace(st.Message()); detail != "" {
+			msg = fmt.Sprintf("authentication failed: %s", detail)
+		} else {
+			msg = "authentication failed: invalid username or password"
+		}
+	case codes.PermissionDenied:
+		if detail := strings.TrimSpace(st.Message()); detail != "" {
+			msg = fmt.Sprintf("permission denied: %s", detail)
+		} else {
+			msg = "permission denied by SR Linux gNMI server"
+		}
+	case codes.DeadlineExceeded:
+		msg = fmt.Sprintf("connection timed out (%s)", backend)
+	case codes.Unavailable:
+		msg = fmt.Sprintf("gNMI server unavailable (%s): %s", backend, st.Message())
+	default:
+		msg = fmt.Sprintf("gNMI error (%s): %s", st.Code(), st.Message())
+	}
+	return &wrappedGNMIError{msg: msg, err: err}
 }
 
 // formatGNMIError translates gRPC status errors into clear, actionable messages.
