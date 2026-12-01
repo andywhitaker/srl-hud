@@ -68,6 +68,10 @@ type themeStyles struct {
 	modalInputActive lipgloss.Style
 	modalError       lipgloss.Style
 
+	// Patchy easter-egg chat bubble
+	patchyBorder lipgloss.Style
+	patchyBubble lipgloss.Style
+
 	// Footer bar
 	footerBg        lipgloss.Style
 	footerBrand     lipgloss.Style
@@ -161,6 +165,9 @@ func newThemeStyles(profile termenv.Profile) themeStyles {
 		modalInput:       s().Foreground(cText).Background(lipgloss.Color("236")),
 		modalInputActive: s().Foreground(cBright).Background(cTabActiveBg).Bold(true),
 		modalError:       s().Foreground(cRed).Background(cBarBg).Bold(true),
+
+		patchyBorder: s().Foreground(lipgloss.Color("222")),
+		patchyBubble: s().Background(lipgloss.Color("235")).Foreground(lipgloss.Color("230")),
 
 		footerBg:        s().Background(cBarBg).Foreground(cText),
 		footerBrand:     s().Background(cBrandBg).Foreground(cBright).Bold(true),

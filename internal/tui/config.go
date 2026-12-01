@@ -43,6 +43,10 @@ type Config struct {
 	// ColorMode controls color output degradation: "auto", "truecolor", "256", or "none".
 	ColorMode string
 
+	// PatchyRenderMode optionally overrides how the Patchy easter-egg sprite is rendered.
+	// Defaults to PatchyRenderAuto (auto-detects Kitty Graphics Protocol with half-block fallback).
+	PatchyRenderMode PatchyRenderMode
+
 	// Version is an optional version string displayed in the HUD header/about metadata.
 	Version string
 }

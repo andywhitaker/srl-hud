@@ -2,6 +2,7 @@ package tui
 
 import (
 	"fmt"
+	"os"
 	"sort"
 	"strings"
 	"sync/atomic"
@@ -101,6 +102,9 @@ type Model struct {
 	// YANG X-Ray inspection state & history.
 	xrayState
 
+	// Patchy Clippy-style easter-egg assistant state.
+	patchy patchyState
+
 	// Child exit tracking.
 	exited   bool
 	exitCode int
@@ -135,6 +139,7 @@ func NewModel(cfg Config) (*Model, error) {
 		layout:       lay,
 		emu:          emu,
 		contextCache: newContextCache(),
+		patchy:       patchyState{renderMode: cfg.PatchyRenderMode},
 	}
 
 	return m, nil
@@ -154,6 +159,16 @@ func Run(cfg Config) error {
 			_ = m.cfg.Data.Close()
 		}
 	}()
+
+	// Auto-detect Kitty Graphics Protocol support before Bubble Tea takes over stdin/stdout.
+	if m.patchy.renderMode == PatchyRenderAuto {
+		m.patchy.renderMode = detectPatchyRenderMode(cfg.ColorMode)
+	}
+	if m.patchy.renderMode == PatchyRenderKitty {
+		defer func() {
+			_, _ = os.Stdout.WriteString(kittyDeletePatchyDataSequence())
+		}()
+	}
 
 	// Best-effort initial terminal size so child PTY starts at accurate dimensions.
 	initW, initH := m.width, m.height
@@ -232,6 +247,15 @@ func (m *Model) Init() tea.Cmd {
 
 // Update implements tea.Model.
 func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
+	wasLanded := m.patchy.phase == patchyPhaseVisible
+	next, cmd := m.updateInner(msg)
+	if nm, ok := next.(*Model); ok && wasLanded {
+		nm.refreshKittyAfterScreenUpdate(msg)
+	}
+	return next, cmd
+}
+
+func (m *Model) updateInner(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
 	case tea.WindowSizeMsg:
 		m.width = msg.Width
@@ -255,6 +279,9 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case authResultMsg:
 		return m.handleAuthResultMsg(msg)
+
+	case patchyTickMsg:
+		return m.handlePatchyTickMsg(msg)
 
 	case deviceCapsLoadedMsg:
 		if msg.caps != nil {
@@ -396,6 +423,9 @@ func (m *Model) View() string {
 
 	showCursor := !m.authModal.open && (m.focus == FocusCLI || !lay.ShowHUD)
 	leftLines := renderVTLines(m.emu, lay.LeftW, lay.BodyH, showCursor, m.leftScrollOffset, m.colorProfile)
+	if m.patchy.visible() || m.patchy.kittyNeedsClear {
+		leftLines = m.renderPatchyOverlay(leftLines, lay.LeftW, lay.BodyH)
+	}
 
 	var bodyLines []string
 	if lay.ShowHUD {
@@ -435,6 +465,9 @@ func (m *Model) View() string {
 	outLines = append(outLines, bodyLines...)
 	if lay.FooterH > 0 {
 		outLines = append(outLines, m.renderFooter(lay.TotalW))
+	}
+	if kittySeq := m.patchyKittyOverlaySeq(lay); kittySeq != "" && len(outLines) > 0 {
+		outLines[len(outLines)-1] = kittySeq + outLines[len(outLines)-1]
 	}
 
 	return strings.Join(outLines, "\n")
@@ -599,10 +632,11 @@ func (m *Model) handleKeyMsg(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 
 	// 3. Left CLI focused -> snap scrollback to bottom and forward keystroke to PTY stdin.
 	m.leftScrollOffset = 0
+	patchyCmd := m.trackPatchyCLIKey(msg)
 	if raw := encodeKeyMsg(msg); len(raw) > 0 {
 		m.injectIntoPTY(string(raw))
 	}
-	return m, nil
+	return m, patchyCmd
 }
 
 func (m *Model) handleHUDKeyMsg(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
@@ -1104,10 +1138,14 @@ func (m *Model) handleMouseMsg(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 
-	// Left PTY Pane click -> Focus CLI, or Click-to-Inspect YANG X-Ray when clicking directly on output text.
+	// Left PTY Pane click -> Focus CLI, or Click-to-Inspect YANG X-Ray when the HUD is active.
 	if msg.X >= 0 && msg.X < lay.LeftW && msg.Y >= 0 && msg.Y < lay.BodyH {
 		wasHUDFocused := m.focus == FocusHUD
 		m.focus = FocusCLI
+		if !m.hudOpen || !lay.ShowHUD {
+			// Do not auto-open the HUD or trigger X-Ray when the HUD is minimized.
+			return m, nil
+		}
 		if wasHUDFocused && !msg.Alt && !msg.Ctrl {
 			// Clicking back into the main CLI window from the HUD restores keyboard focus
 			// without accidentally hijacking the right panel into YANG X-Ray.
@@ -1120,9 +1158,12 @@ func (m *Model) handleMouseMsg(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 }
 
 // handleLeftPaneClick maps a viewport coordinate in the left sr_cli pane to the scrollback+screen
-// buffer, resolves the clicked line via parser.ResolveClickedLineWithWidth, opens the HUD in YANG X-Ray
-// mode, and kicks off async live state / referenced object fetches.
+// buffer, resolves the clicked line via parser.ResolveClickedLineWithWidth, switches the active HUD
+// to YANG X-Ray mode, and kicks off async live state / referenced object fetches.
 func (m *Model) handleLeftPaneClick(col, row int, allowPromptRow bool) tea.Cmd {
+	if !m.hudOpen || !m.layout.ShowHUD {
+		return nil
+	}
 	allLines, sbCount, cursorRow, _ := extractBufferLines(m.emu, clickContextScroll)
 	if len(allLines) == 0 {
 		return nil
@@ -1172,11 +1213,6 @@ func (m *Model) handleLeftPaneClick(col, row int, allowPromptRow bool) tea.Cmd {
 		return nil
 	}
 
-	// Automatically open HUD if collapsed and switch to YANG X-Ray tab.
-	if !m.hudOpen {
-		m.hudOpen = true
-		m.applyLayoutResize()
-	}
 	m.pushXRayHistory(target.SchemaPath, target.ReconstructedPath, target.ReferencedValue)
 	m.activeTab = HUDTabXRay
 	m.xrayScroll = 0
@@ -1703,6 +1739,7 @@ func (m *Model) toggleHUD() {
 		m.focus = FocusCLI
 		m.draggingDivider = false
 		m.stopWatch()
+		m.hidePatchyImmediately()
 	}
 	m.applyLayoutResize()
 }
@@ -1713,6 +1750,7 @@ func (m *Model) applyLayoutResize() {
 		m.focus = FocusCLI
 		m.draggingDivider = false
 		m.stopWatch()
+		m.hidePatchyImmediately()
 	}
 	if m.emu != nil {
 		m.emu.Resize(m.layout.LeftW, m.layout.BodyH)
@@ -1747,6 +1785,7 @@ func (m *Model) injectCompletion(val, selectedSchemaPath string, allowAutoEnter 
 	if val == "" {
 		return
 	}
+	m.patchy.consecutiveSpaces = 0
 	ctx := m.cliCtx
 	res := m.resolved
 	if m.emu != nil {
@@ -2107,3 +2146,15 @@ func (m *Model) FeedVTOutput(data []byte) {
 func (m *Model) SetInputWriter(fn func([]byte) error) {
 	m.writeInput = fn
 }
+
+// PatchyVisible reports whether the Patchy easter-egg overlay is currently visible or animating.
+func (m *Model) PatchyVisible() bool { return m.patchy.visible() }
+
+// PatchyMessage returns the current speech-bubble text for Patchy.
+func (m *Model) PatchyMessage() string { return m.patchy.message }
+
+// PatchyRenderMode returns the active rendering backend used for Patchy.
+func (m *Model) PatchyRenderMode() PatchyRenderMode { return m.patchy.renderMode }
+
+// SetPatchyRenderMode overrides Patchy's rendering backend (useful for tests).
+func (m *Model) SetPatchyRenderMode(mode PatchyRenderMode) { m.patchy.renderMode = mode }

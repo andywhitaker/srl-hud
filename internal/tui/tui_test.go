@@ -924,7 +924,7 @@ func TestClickToInspectYANGXRay(t *testing.T) {
 	m, err := NewModel(Config{
 		Schema:         newMockSchema(),
 		Data:           newMockDataProvider(),
-		InitialHUDOpen: false, // Start collapsed to verify click auto-opens HUD!
+		InitialHUDOpen: false, // Start collapsed to verify click does NOT auto-open HUD!
 		ColorMode:      "256",
 	})
 	if err != nil {
@@ -944,7 +944,7 @@ func TestClickToInspectYANGXRay(t *testing.T) {
 	))
 	runCmd(m, m.EvaluateContextNow())
 
-	// Click directly on "IMPORT-SPINE" on row 3 (0-based: row 0 header, 1 cmd, 2 group, 3 import-policy).
+	// While HUD is minimized, clicking on "IMPORT-SPINE" must NOT auto-open the HUD or trigger X-Ray.
 	_, cmd := m.Update(tea.MouseMsg{
 		X:      26, // on "IMPORT-SPINE"
 		Y:      3,
@@ -953,11 +953,30 @@ func TestClickToInspectYANGXRay(t *testing.T) {
 	})
 	runCmd(m, cmd)
 
-	if !m.HUDOpen() {
-		t.Fatalf("expected left-pane click to auto-open collapsed HUD")
+	if m.HUDOpen() {
+		t.Fatalf("expected left-pane click while HUD is minimized to keep HUD closed")
 	}
+	if m.XRayTarget() != nil {
+		t.Fatalf("expected no X-Ray inspection while HUD is minimized, got %+v", m.XRayTarget())
+	}
+
+	// Open HUD explicitly via F2, then click "IMPORT-SPINE" -> should open YANG X-Ray.
+	_, f2Cmd := m.Update(tea.KeyMsg{Type: tea.KeyF2})
+	runCmd(m, f2Cmd)
+	if !m.HUDOpen() {
+		t.Fatalf("expected F2 to open HUD")
+	}
+
+	_, cmd = m.Update(tea.MouseMsg{
+		X:      26, // on "IMPORT-SPINE"
+		Y:      3,
+		Button: tea.MouseButtonLeft,
+		Action: tea.MouseActionPress,
+	})
+	runCmd(m, cmd)
+
 	if m.ActiveTab() != HUDTabXRay {
-		t.Fatalf("expected click to switch HUD to X-Ray tab")
+		t.Fatalf("expected click while HUD is active to switch HUD to X-Ray tab")
 	}
 	if m.XRayTarget() == nil || m.XRayTarget().SchemaPath != "/network-instance/protocols/bgp/group/import-policy" {
 		t.Fatalf("unexpected XRayTarget: %+v", m.XRayTarget())
@@ -1274,7 +1293,7 @@ func TestXRayGenericLeafRefObjectPreview(t *testing.T) {
 	m, err := NewModel(Config{
 		Schema:         newMockSchema(),
 		Data:           dp,
-		InitialHUDOpen: false,
+		InitialHUDOpen: true,
 		ColorMode:      "256",
 	})
 	if err != nil {

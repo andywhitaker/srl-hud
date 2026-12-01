@@ -4,6 +4,49 @@ On-box contextual HUD and click-to-inspect YANG X-Ray TUI wrapper for Nokia SR L
 
 `srl-hud` wraps native `sr_cli` in a real PTY + VT100 terminal emulator on the left while adding a collapsible contextual HUD panel on the right. When the HUD is closed (`F2` or `Ctrl+\`), it looks and behaves like stock `sr_cli`.
 
+## Quick Install
+
+Pre-built static `linux/amd64` release artifacts are published on [GitHub Releases](https://github.com/andywhitaker/srl-hud/releases/latest) — no Go toolchain or external runtime dependencies required.
+
+### Option 1: Debian Package (Recommended)
+
+Installs `/usr/local/bin/srl-hud` and automatically pre-warms the shared SR Linux YANG schema cache (`/var/cache/srl-hud/schema.gob`).
+
+**Directly on an SR Linux node (from Linux bash):**
+```bash
+curl -fsSL -o /tmp/srl-hud_0.1.0_amd64.deb \
+  https://github.com/andywhitaker/srl-hud/releases/latest/download/srl-hud_0.1.0_amd64.deb
+sudo dpkg -i /tmp/srl-hud_0.1.0_amd64.deb
+```
+
+**On a Containerlab SR Linux node (from your lab host):**
+```bash
+curl -fsSL -o /tmp/srl-hud_0.1.0_amd64.deb \
+  https://github.com/andywhitaker/srl-hud/releases/latest/download/srl-hud_0.1.0_amd64.deb
+docker cp /tmp/srl-hud_0.1.0_amd64.deb <container-name>:/tmp/
+docker exec <container-name> dpkg -i /tmp/srl-hud_0.1.0_amd64.deb
+```
+
+### Option 2: Standalone Binary
+
+If you prefer a single drop-in executable without `dpkg`:
+
+```bash
+curl -fsSL -o /tmp/srl-hud \
+  https://github.com/andywhitaker/srl-hud/releases/latest/download/srl-hud-linux-amd64
+sudo install -m 0755 /tmp/srl-hud /usr/local/bin/srl-hud
+```
+
+### Running `srl-hud`
+
+Launch `srl-hud` from a shell on the SR Linux node (or via `docker exec -it <container-name> srl-hud`):
+
+```bash
+srl-hud
+```
+
+It starts immediately in YANG-only mode if no credentials are configured — press **`F6`** inside the TUI at any time to log in to local gNMI in memory and unlock live telemetry, leafref candidates, and configured-node highlights. You can also pass credentials via `~/.netrc` or environment variables (see [Datastore Discovery & Credentials](#datastore-discovery--credentials)).
+
 ## Features
 
 - **Native `sr_cli` PTY wrapper**: Full interactive `sr_cli` experience (tab completion, `?`, history, paging, colors, resizing, and width-aware mid-token soft-wrap handling) with `TERM=xterm-256color` inside the child PTY.
@@ -44,13 +87,13 @@ On-box contextual HUD and click-to-inspect YANG X-Ray TUI wrapper for Nokia SR L
 | `Alt+-` / `Alt+=` (or `Alt+,` / `Alt+.`) | Narrow / widen right HUD panel by 4 columns |
 | Drag vertical divider (`┃`) | Resize CLI vs. HUD split width smoothly with the mouse |
 | `Alt+1` .. `Alt+9` | Complete candidate (or filtered child) 1..9 cleanly into `sr_cli` while typing |
-| Left click on output text (CLI pane) | Inspect clicked line/token in YANG X-Ray (`Alt+Click` also inspects active prompt; clicking from HUD or on blank space just refocuses CLI) |
-| Left click (HUD row) | Always completes the clicked item (child or candidate) into `sr_cli` |
+| Left click on output text (CLI pane) | Inspect clicked line/token in YANG X-Ray when HUD is active (`Alt+Click` also inspects active prompt; clicking while HUD is minimized keeps it closed) |
+| Left click (HUD row) | Completes the clicked item into `sr_cli` (auto-enters navigable YANG containers & single-key list layers when no command verb is active) |
 | Click `ⓘ` / Right-click (HUD row) | Inspect that item in `2:X-Ray` with its live datastore value |
 | `Backspace` (or click `[← Back]`) | Navigate backward through YANG X-Ray inspection history |
 | `1` / `2` (HUD focused) | Switch HUD mode (`Context` / `YANG X-Ray`) |
 | `Up`/`Down` or `j`/`k` (HUD) | Navigate candidates or scroll X-Ray details |
-| `Enter` (HUD) | Complete selected item into `sr_cli` (or follow `LeafRef →` in X-Ray) |
+| `Enter` (HUD) | Complete selected item into `sr_cli` (auto-enters navigable layers, or follows `LeafRef →` in X-Ray) |
 | `x` (HUD) | Inspect selected `1:Context` item in `2:X-Ray` |
 | `i` (X-Ray) | Type the inspected YANG node keyword straight into `sr_cli` |
 | `Esc` (HUD / Modal) | Close help/search/auth modal or return keyboard focus to `sr_cli` |
@@ -66,7 +109,7 @@ internal/datastore/  Local gNMI Unix-socket auto-discovery, auth, caching, and q
 internal/tui/        Bubble Tea + creack/pty + charmbracelet/x/vt split-pane TUI
 packaging/           nfpm manifest and Debian postinstall script
 scripts/             Static linux/amd64 .deb build script
-lab/                 Single-node Containerlab SR Linux development topology
+lab/                 Two-node (leaf1 + spine1) Containerlab SR Linux lab with LLDP, OSPFv2, and IPv4/IPv6 eBGP
 ```
 
 ## Datastore Discovery & Credentials
@@ -116,15 +159,15 @@ Because the right-hand HUD tracks your active CLI position from the prompt, any 
 
 Custom prompts that omit the context path or datastore mode are ignored and fall back to root `/` context tracking.
 
-## Building & Installing on SR Linux
+## Building from Source
 
-Build the static `linux/amd64` binary and Debian package (`dist/srl-hud_0.1.0_amd64.deb`):
+Requires Go 1.24+ and either `nfpm` or `dpkg-deb`. Build the static `linux/amd64` binary (`bin/srl-hud`) and Debian package (`dist/srl-hud_0.1.0_amd64.deb`):
 
 ```bash
 ./scripts/build-deb.sh
 ```
 
-Copy and install on an SR Linux node (or Containerlab node):
+Copy and install onto a Containerlab SR Linux node:
 
 ```bash
 docker cp dist/srl-hud_0.1.0_amd64.deb clab-srl-hud-leaf1:/tmp/
