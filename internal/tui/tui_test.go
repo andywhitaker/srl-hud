@@ -3,7 +3,6 @@ package tui
 import (
 	"bytes"
 	"context"
-	"encoding/base64"
 	"fmt"
 	"sort"
 	"strings"
@@ -596,9 +595,9 @@ func runCmd(m *Model, cmd tea.Cmd) {
 	}
 	_, next := m.Update(msg)
 	if next != nil {
-		// Avoid recursing on timer ticks (debounce / clipboard clear) in unit tests.
+		// Avoid recursing on timer ticks (debounce) in unit tests.
 		switch msg.(type) {
-		case contextDebounceMsg, clipboardStatusMsg:
+		case contextDebounceMsg:
 			return
 		}
 		runCmd(m, next)
@@ -921,7 +920,7 @@ func TestGenericLeafRefView(t *testing.T) {
 	}
 }
 
-func TestClickToInspectYANGXRayAndOSC52(t *testing.T) {
+func TestClickToInspectYANGXRay(t *testing.T) {
 	m, err := NewModel(Config{
 		Schema:         newMockSchema(),
 		Data:           newMockDataProvider(),
@@ -932,12 +931,6 @@ func TestClickToInspectYANGXRayAndOSC52(t *testing.T) {
 		t.Fatalf("NewModel: %v", err)
 	}
 	m.Update(tea.WindowSizeMsg{Width: 140, Height: 40})
-
-	var clipboardSeq string
-	m.SetClipboardWriter(func(seq string) error {
-		clipboardSeq = seq
-		return nil
-	})
 
 	// Populate terminal with realistic SR Linux `info` output.
 	m.FeedVTOutput([]byte(
@@ -988,19 +981,12 @@ func TestClickToInspectYANGXRayAndOSC52(t *testing.T) {
 			t.Errorf("X-Ray view missing %q:\n%s", want, view)
 		}
 	}
-
-	// Focus HUD and press 'c' to copy gNMI path via OSC 52.
-	m.Update(tea.KeyMsg{Type: tea.KeyCtrlCloseBracket})
-	_, copyCmd := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'c'}})
-	runCmd(m, copyCmd)
-
-	wantGNMI := "/network-instance[name=default]/protocols/bgp/group[group-name=SPINES]/import-policy"
-	wantOSC52 := "\x1b]52;c;" + base64.StdEncoding.EncodeToString([]byte(wantGNMI)) + "\x07"
-	if clipboardSeq != wantOSC52 {
-		t.Fatalf("OSC52 = %q, want %q", clipboardSeq, wantOSC52)
+	if strings.Contains(view, "Copy gNMI") {
+		t.Fatalf("expected Copy gNMI action to be removed from X-Ray view:\n%s", view)
 	}
 
-	// Press Enter in X-Ray -> follows LeafRefTarget to /routing-policy/policy/name!
+	// Focus HUD and press Enter in X-Ray -> follows LeafRefTarget to /routing-policy/policy/name!
+	m.Update(tea.KeyMsg{Type: tea.KeyCtrlCloseBracket})
 	m.Update(tea.KeyMsg{Type: tea.KeyEnter})
 	if m.XRayNode() == nil || m.XRayNode().Path != "/routing-policy/policy/name" {
 		t.Fatalf("expected Enter in X-Ray to follow LeafRefTarget, got %+v", m.XRayNode())
@@ -1966,11 +1952,14 @@ func TestSoftWrappedMidTokenContextAndFooter(t *testing.T) {
 		t.Fatalf("mid-token soft-wrap corrupted IP address into %q", joinedPath)
 	}
 
-	// Verify footer breadcrumb displays intact 192.168.100.2.
+	// Verify footer omits redundant CLI path breadcrumb while keeping brand, datastore, and backend.
 	viewLines := strings.Split(parser.StripANSI(m.View()), "\n")
 	footerLine := viewLines[len(viewLines)-1]
-	if !strings.Contains(footerLine, "192.168.100.2") {
-		t.Fatalf("expected intact 192.168.100.2 in footer breadcrumb, got: %q", footerLine)
+	if strings.Contains(footerLine, "192.168.100.2") || strings.Contains(footerLine, "network-instance") {
+		t.Fatalf("expected footer not to display redundant path breadcrumb, got: %q", footerLine)
+	}
+	if !strings.Contains(footerLine, "srl-hud") || !strings.Contains(footerLine, "candidate") {
+		t.Fatalf("expected brand and datastore in footer, got: %q", footerLine)
 	}
 
 	// Verify Alt+Click on the active wrapped prompt header row resolves intact 192.168.100.2!

@@ -7,7 +7,7 @@ On-box contextual HUD and click-to-inspect YANG X-Ray TUI wrapper for Nokia SR L
 ## Features
 
 - **Native `sr_cli` PTY wrapper**: Full interactive `sr_cli` experience (tab completion, `?`, history, paging, colors, resizing, and width-aware mid-token soft-wrap handling) with `TERM=xterm-256color` inside the child PTY.
-- **Click-to-Inspect YANG X-Ray + Back History**: Click any line or token in `info`, `info flat`, `show`, or prompt headers to inspect its compiled SR Linux YANG schema node — path, module, config/state badge, full description, type/enums/ranges/defaults, `must`/`when` constraints, `leafref` target, live operational/running value, referenced object preview, and OSC 52 copyable gNMI path. Follow `LeafRef →` links or inspect child nodes and step backward via `Backspace` or clicking `[← Back]`.
+- **Click-to-Inspect YANG X-Ray + Back History**: Click any line or token in `info`, `info flat`, `show`, or prompt headers to inspect its compiled SR Linux YANG schema node — path, module, config/state badge, full description, type/enums/ranges/defaults, `must`/`when` constraints, `leafref` target, live operational/running value, and referenced object preview. Follow `LeafRef →` links or inspect child nodes and step backward via `Backspace` or clicking `[← Back]`.
 - **Realtime gNMI `Subscribe` Live Telemetry Dock (`F3` / `l` / `--no-live`)**: Streams live operational state inside a **fixed-height, collapsible bottom dock** so `CHILDREN` and Input Assist never shift vertically as you navigate. Collapse it anytime to a single 1-line live summary strip (`▸ LIVE BGP (default) • 2/2 est [F3]`):
   - **Live Interface Card**: Oper/admin state badges, speed, MTU, description, live Rx/Tx throughput (`bps`/`kbps`/`Mbps`/`Gbps`), highlighted error/discard counters, and LLDP neighbors.
   - **Live VXLAN Card**: `vxlan-interface` oper status, ingress VNI, `bridged`/`routed` type, source IP, and bound network-instance (`[FREE]` vs `[vrf]`).
@@ -53,7 +53,6 @@ On-box contextual HUD and click-to-inspect YANG X-Ray TUI wrapper for Nokia SR L
 | `Enter` (HUD) | Complete selected item into `sr_cli` (or follow `LeafRef →` in X-Ray) |
 | `x` (HUD) | Inspect selected `1:Context` item in `2:X-Ray` |
 | `i` (X-Ray) | Type the inspected YANG node keyword straight into `sr_cli` |
-| `c` (HUD) | Copy gNMI path to clipboard via OSC 52 |
 | `Esc` (HUD / Modal) | Close help/search/auth modal or return keyboard focus to `sr_cli` |
 
 ## Architecture

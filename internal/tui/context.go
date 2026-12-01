@@ -2,7 +2,6 @@ package tui
 
 import (
 	"context"
-	"encoding/base64"
 	"sort"
 	"strings"
 	"time"
@@ -89,15 +88,6 @@ type (
 		concretePath string
 		configured   map[string]bool
 		err          error
-	}
-
-	clipboardStatusMsg struct {
-		text string
-		err  error
-	}
-
-	clipboardClearMsg struct {
-		seq uint64
 	}
 )
 
@@ -651,20 +641,6 @@ func buildGNMIPath(concreteSegments []string, schema model.SchemaIndex) string {
 	return "/" + strings.Join(out, "/")
 }
 
-// buildGNMIPathForTarget builds the best gNMI path for an inspected ClickedTarget or SchemaNode.
-func buildGNMIPathForTarget(target *model.ClickedTarget, node *model.SchemaNode, schema model.SchemaIndex) string {
-	if target != nil && len(target.PathSegments) > 0 {
-		return buildGNMIPath(target.PathSegments, schema)
-	}
-	if node != nil && node.Path != "" {
-		return node.Path
-	}
-	if target != nil && target.SchemaPath != "" {
-		return target.SchemaPath
-	}
-	return "/"
-}
-
 // flattenSubinterfaces collects all subinterfaces across all interfaces, filters them by
 // the user's partial token, and orders unbound ([FREE]) subinterfaces first for fast binding.
 func flattenSubinterfaces(ifaces []model.InterfaceInfo, filter string) []model.SubinterfaceInfo {
@@ -748,12 +724,6 @@ func filterGenericCandidates(items []model.LeafRefCandidate, filter string) []mo
 		}
 	}
 	return out
-}
-
-// formatOSC52 encodes text into an xterm OSC 52 clipboard escape sequence.
-func formatOSC52(text string) string {
-	encoded := base64.StdEncoding.EncodeToString([]byte(text))
-	return "\x1b]52;c;" + encoded + "\x07"
 }
 
 // Async DataProvider fetch commands (never block Bubble Tea Update/View).
@@ -943,10 +913,4 @@ func fetchConfiguredChildrenCmd(data model.DataProvider, seq uint64, concretePat
 			err:          err,
 		}
 	}
-}
-
-func scheduleClipboardClearCmd(seq uint64) tea.Cmd {
-	return tea.Tick(2500*time.Millisecond, func(time.Time) tea.Msg {
-		return clipboardClearMsg{seq: seq}
-	})
 }

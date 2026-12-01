@@ -3,7 +3,6 @@ package tui
 import (
 	"context"
 	"fmt"
-	"os"
 	"sort"
 	"strings"
 	"sync/atomic"
@@ -62,7 +61,6 @@ type Model struct {
 	pty              *ptySession
 	writeInput       func([]byte) error
 	resizePTY        func(cols, rows int) error
-	writeClipboard   func(osc52Seq string) error
 
 	// Live Context Engine state.
 	cliCtx      model.CLIContext
@@ -160,10 +158,6 @@ type Model struct {
 	xrayFetchSeq      uint64
 	xrayHistory       []xraySnapshot
 
-	// Transient clipboard feedback.
-	clipboardMsg string
-	clipboardSeq uint64
-
 	// Child exit tracking.
 	exited   bool
 	exitCode int
@@ -199,10 +193,6 @@ func NewModel(cfg Config) (*Model, error) {
 		emu:               emu,
 		prefixSets:        make(map[string]*model.PrefixSetInfo),
 		prefixSetsLoading: make(map[string]bool),
-		writeClipboard: func(seq string) error {
-			_, err := os.Stdout.WriteString(seq)
-			return err
-		},
 	}
 
 	return m, nil
@@ -447,20 +437,6 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		} else {
 			m.xrayStateErr = nil
 			m.xrayStateValue = msg.value
-		}
-		return m, nil
-
-	case clipboardStatusMsg:
-		if msg.err == nil {
-			m.clipboardMsg = msg.text
-			m.clipboardSeq++
-			return m, scheduleClipboardClearCmd(m.clipboardSeq)
-		}
-		return m, nil
-
-	case clipboardClearMsg:
-		if msg.seq == m.clipboardSeq {
-			m.clipboardMsg = ""
 		}
 		return m, nil
 	}
@@ -724,8 +700,6 @@ func (m *Model) handleHUDKeyMsg(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 				return m, m.moveHUDSelection(1)
 			case 'r':
 				return m, m.forceRefreshCmd()
-			case 'c':
-				return m, m.copyCurrentGNMIPathCmd()
 			case 'a':
 				m.showAllSchemaNodes = !m.showAllSchemaNodes
 				m.selectedIdx = 0
@@ -1183,9 +1157,6 @@ func (m *Model) handleMouseMsg(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 					}
 				}
 				return m, m.inspectSchemaPath(hit.schemaPath)
-
-			case hudHitCopyGNMI:
-				return m, m.copyGNMIPathCmd(hit.value)
 
 			case hudHitXRayBack:
 				m.popXRayHistory()
@@ -1831,31 +1802,6 @@ func (m *Model) fetchPrefixSetsForPolicy(pol *model.RoutingPolicyInfo) tea.Cmd {
 	return tea.Batch(cmds...)
 }
 
-func (m *Model) copyCurrentGNMIPathCmd() tea.Cmd {
-	var path string
-	if m.activeTab == HUDTabXRay && (m.xrayTarget != nil || m.xrayNode != nil) {
-		path = buildGNMIPathForTarget(m.xrayTarget, m.xrayNode, m.cfg.Schema)
-	} else {
-		path = m.resolved.GNMIPath
-	}
-	return m.copyGNMIPathCmd(path)
-}
-
-func (m *Model) copyGNMIPathCmd(path string) tea.Cmd {
-	if path == "" {
-		return nil
-	}
-	seq := formatOSC52(path)
-	writer := m.writeClipboard
-	return func() tea.Msg {
-		var err error
-		if writer != nil {
-			err = writer(seq)
-		}
-		return clipboardStatusMsg{text: "Copied gNMI", err: err}
-	}
-}
-
 func (m *Model) toggleHUD() {
 	m.hudOpen = !m.hudOpen
 	if !m.hudOpen {
@@ -2210,9 +2156,4 @@ func (m *Model) FeedVTOutput(data []byte) {
 // SetInputWriter installs a custom writer for bytes forwarded/injected into the child PTY.
 func (m *Model) SetInputWriter(fn func([]byte) error) {
 	m.writeInput = fn
-}
-
-// SetClipboardWriter installs a custom writer for OSC 52 clipboard escape sequences.
-func (m *Model) SetClipboardWriter(fn func(string) error) {
-	m.writeClipboard = fn
 }

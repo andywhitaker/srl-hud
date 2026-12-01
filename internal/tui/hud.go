@@ -18,7 +18,6 @@ const (
 	hudHitInsertValue
 	hudHitInsertPolicy
 	hudHitInspectSchema
-	hudHitCopyGNMI
 	hudHitXRayBack
 	hudHitToggleShowAll
 	hudHitToggleLiveDock
@@ -1363,19 +1362,9 @@ func (m *Model) buildXRayRows(w int) []hudRenderedRow {
 		add(formatBadge(m.styles.badgeNeutral, string(m.xrayTarget.Source)), hudHit{})
 	}
 
-	// Copyable gNMI path + quick Type-into-CLI action rows.
-	gnmiPath := buildGNMIPathForTarget(m.xrayTarget, m.xrayNode, m.cfg.Schema)
-	add("", hudHit{})
-	copyLabel := "[c] Copy gNMI path"
-	if m.clipboardMsg != "" {
-		copyLabel = "✓ " + m.clipboardMsg
-	}
-	copyHit := hudHit{kind: hudHitCopyGNMI, value: gnmiPath}
-	add(m.styles.accentLink.Render(copyLabel), copyHit)
-	for _, wl := range wrapText(gnmiPath, w) {
-		add(m.styles.codeText.Render(wl), copyHit)
-	}
+	// Quick Type-into-CLI action row.
 	if m.xrayNode != nil && m.xrayNode.Name != "" {
+		add("", hudHit{})
 		insertLabel := fmt.Sprintf("[i] Type '%s' into CLI", truncatePlain(m.xrayNode.Name, max(6, w-20)))
 		add(m.styles.accentLink.Render(insertLabel), hudHit{kind: hudHitInsertValue, value: m.xrayNode.Name})
 	}
@@ -1580,7 +1569,6 @@ func (m *Model) buildHelpRows(w int) []hudRenderedRow {
 	addRow("Enter", "Complete selected item into CLI")
 	addRow("x", "Inspect selected item in X-Ray")
 	addRow("i", "Type X-Ray node into CLI")
-	addRow("c", "Copy gNMI path (OSC 52)")
 	addRow("l", "Expand / collapse Live dock")
 	addRow("u", "Open gNMI auth modal (F6)")
 	addRow("m", "Toggle mouse mode (F7)")
@@ -1699,11 +1687,9 @@ func (m *Model) renderFooter(width int) string {
 		backendPart = m.styles.footerWarn.Render(" YANG-only ")
 	}
 
-	// Transient clipboard, scrollback, or mouse-off status.
+	// Transient scrollback or mouse-off status.
 	statusExtra := ""
-	if m.clipboardMsg != "" {
-		statusExtra = m.styles.footerOK.Render(" ✓ " + m.clipboardMsg + " ")
-	} else if m.leftScrollOffset > 0 {
+	if m.leftScrollOffset > 0 {
 		statusExtra = m.styles.footerWarn.Render(fmt.Sprintf(" ↑%d ", m.leftScrollOffset))
 	} else if !m.mouseEnabled {
 		statusExtra = m.styles.footerWarn.Render(" Mouse:OFF ")
@@ -1724,26 +1710,7 @@ func (m *Model) renderFooter(width int) string {
 
 	sep := m.styles.footerHints.Render("│")
 
-	fixedW := lipgloss.Width(brand) + lipgloss.Width(sep) + lipgloss.Width(dsPart) +
-		lipgloss.Width(sep) + lipgloss.Width(backendPart) + lipgloss.Width(statusExtra) +
-		lipgloss.Width(hintsPart) + 2
-
-	// Breadcrumb path takes remaining space in the center.
-	crumb := "/"
-	if len(m.cliCtx.ActivePath) > 0 {
-		crumb = "/" + strings.Join(m.cliCtx.ActivePath, "/")
-	} else if len(m.cliCtx.PromptPath) > 0 {
-		crumb = "/" + strings.Join(m.cliCtx.PromptPath, "/")
-	}
-
-	availCrumb := width - fixedW
-	var crumbPart string
-	if availCrumb >= 6 {
-		crumbStr := truncatePathLeft(crumb, availCrumb-2)
-		crumbPart = sep + m.styles.footerPath.Render(" "+crumbStr+" ")
-	}
-
-	leftSide := brand + sep + dsPart + crumbPart
+	leftSide := brand + sep + dsPart
 	rightSide := statusExtra + backendPart + sep + hintsPart
 
 	leftW := lipgloss.Width(leftSide)
