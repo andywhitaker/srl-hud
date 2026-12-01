@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"github.com/charmbracelet/colorprofile"
 	tea "github.com/charmbracelet/bubbletea"
@@ -624,7 +625,7 @@ func (m *Model) handleKeyMsg(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		if r >= '1' && r <= '9' && m.hudOpen && m.activeTab == HUDTabContext && m.resolved.ViewKind != HUDViewOverview {
 			idx := int(r - '1')
 			if val, ok := m.candidateValueAt(idx); ok {
-				m.injectIntoPTY(val + " ")
+				m.injectCandidateCompletion(val)
 			}
 			// Always consume Alt+1..9 while a leafref candidate view is active so ESC+<digit>
 			// (readline numeric prefix arg) is never leaked into sr_cli.
@@ -700,7 +701,7 @@ func (m *Model) handleHUDKeyMsg(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 				return m, nil
 			case 'i':
 				if m.activeTab == HUDTabXRay && m.xrayNode != nil && m.xrayNode.Name != "" {
-					m.injectIntoPTY(m.xrayNode.Name + " ")
+					m.injectCandidateCompletion(m.xrayNode.Name)
 					m.focus = FocusCLI
 					return m, nil
 				}
@@ -752,7 +753,7 @@ func (m *Model) activateSelectedHUDItem() (tea.Model, tea.Cmd) {
 	switch m.resolved.ViewKind {
 	case HUDViewInterfaceLeafRef, HUDViewPolicyLeafRef, HUDViewGenericLeafRef, HUDViewEnumOrConstraint:
 		if val, ok := m.candidateValueAt(m.selectedIdx); ok {
-			m.injectIntoPTY(val + " ")
+			m.injectCandidateCompletion(val)
 			m.focus = FocusCLI
 		}
 		return m, nil
@@ -909,13 +910,13 @@ func (m *Model) handleMouseMsg(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 			switch hit.kind {
 			case hudHitInsertValue:
 				m.selectedIdx = hit.index
-				m.injectIntoPTY(hit.value + " ")
+				m.injectCandidateCompletion(hit.value)
 				m.focus = FocusCLI
 				return m, nil
 
 			case hudHitInsertPolicy:
 				m.selectedIdx = hit.index
-				m.injectIntoPTY(hit.value + " ")
+				m.injectCandidateCompletion(hit.value)
 				m.focus = FocusCLI
 				return m, m.fetchPrefixSetsForSelectedPolicy()
 
@@ -1574,6 +1575,51 @@ func (m *Model) injectIntoPTY(s string) {
 		return
 	}
 	_ = m.writeInput([]byte(s))
+}
+
+// injectCandidateCompletion completes a HUD-selected candidate (via click, Alt+1..9, or Enter)
+// cleanly against whatever partial token is currently at the CLI cursor:
+//   - If a trailing space is present (or line is empty): inserts "val ".
+//   - If the user already typed a case-sensitive prefix of val (e.g. "/ interface ether" -> "ethernet-1/3"):
+//     inserts only the remaining suffix ("net-1/3 ").
+//   - If the user typed a case-insensitive or substring filter (e.g. "import-policy sp" -> "IMPORT-SPINE"
+//     or "/ interface 1/3" -> "ethernet-1/3"): erases the partial token with DEL (\x7f) and inserts "val ".
+//   - If the cursor sits immediately after a schema keyword without a trailing space: prepends a space.
+func (m *Model) injectCandidateCompletion(val string) {
+	if val == "" {
+		return
+	}
+	ctx := m.cliCtx
+	res := m.resolved
+	if m.emu != nil {
+		lines, cursorRow, _ := extractContextScreenLines(m.emu)
+		liveCtx := parser.ParsePromptAndLineWithWidth(lines, cursorRow, m.emu.Width())
+		if liveCtx.Datastore != "" || len(liveCtx.Tokens) > 0 || liveCtx.CurrentToken != "" {
+			ctx = liveCtx
+			res = resolveActiveContext(liveCtx, m.cfg.Schema)
+		}
+	}
+
+	if !ctx.TrailingSpace && ctx.CurrentToken != "" {
+		partial := res.FilterToken
+		if partial == "" && m.activeTab == HUDTabXRay &&
+			strings.HasPrefix(strings.ToLower(val), strings.ToLower(ctx.CurrentToken)) {
+			partial = ctx.CurrentToken
+		}
+		if partial != "" {
+			if strings.HasPrefix(val, partial) {
+				m.injectIntoPTY(val[len(partial):] + " ")
+				return
+			}
+			delCount := utf8.RuneCountInString(partial)
+			m.injectIntoPTY(strings.Repeat("\x7f", delCount) + val + " ")
+			return
+		}
+		m.injectIntoPTY(" " + val + " ")
+		return
+	}
+
+	m.injectIntoPTY(val + " ")
 }
 
 func (m *Model) dataConnected() bool {

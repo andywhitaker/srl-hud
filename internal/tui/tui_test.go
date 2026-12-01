@@ -869,11 +869,11 @@ func TestLeafRefRoutingPolicyAndPrefixSetPreview(t *testing.T) {
 		t.Fatalf("expected action modification local-pref=200 in view:\n%s", view)
 	}
 
-	// Focus HUD and press Enter -> injects selected policy name into PTY.
+	// Focus HUD and press Enter -> completes "IMP" cleanly with "ORT-SPINE " (not "IMPIMPORT-SPINE ")!
 	m.Update(tea.KeyMsg{Type: tea.KeyCtrlCloseBracket})
 	m.Update(tea.KeyMsg{Type: tea.KeyEnter})
-	if sent.String() != "IMPORT-SPINE " {
-		t.Fatalf("Enter on policy injected %q, want %q", sent.String(), "IMPORT-SPINE ")
+	if sent.String() != "ORT-SPINE " {
+		t.Fatalf("Enter on policy injected %q, want %q", sent.String(), "ORT-SPINE ")
 	}
 }
 
@@ -2779,5 +2779,82 @@ func TestTypingListKeyMatchingChildContainerStaysInAssist(t *testing.T) {
 	}, sc)
 	if resPol.SchemaPath != "/routing-policy/policy" || resPol.ViewKind != HUDViewPolicyLeafRef || resPol.FilterToken != "statement" {
 		t.Fatalf("typing 'routing-policy policy statement' dropped out of policy assist: %+v", resPol)
+	}
+}
+
+func TestCandidateCompletionReplacesOrCompletesPartialToken(t *testing.T) {
+	dp := newMockDataProvider()
+	dp.leafRefs["/interface/name"] = []model.LeafRefCandidate{
+		{Value: "ethernet-1/1", Tag: "up"},
+		{Value: "ethernet-1/3", Tag: "up"},
+	}
+
+	sc := newMockSchema()
+	sc.nodes["/network-instance/protocols/ospf"] = &model.SchemaNode{Path: "/network-instance/protocols/ospf", Name: "ospf", Kind: model.NodeKindContainer, Config: true}
+	sc.nodes["/network-instance/protocols/ospf/instance"] = &model.SchemaNode{Path: "/network-instance/protocols/ospf/instance", Name: "instance", Kind: model.NodeKindList, Keys: []string{"name"}, Config: true}
+	sc.nodes["/network-instance/protocols/ospf/instance/version"] = &model.SchemaNode{
+		Path: "/network-instance/protocols/ospf/instance/version", Name: "version", Kind: model.NodeKindLeaf,
+		DataType: "identityref (ospf-version)", Enums: []string{"ospf-v2", "ospf-v3"}, Config: true,
+	}
+
+	var sent string
+	m, err := NewModel(Config{
+		Schema:         sc,
+		Data:           dp,
+		InitialHUDOpen: true,
+		ColorMode:      "none",
+	})
+	if err != nil {
+		t.Fatalf("NewModel: %v", err)
+	}
+	m.writeInput = func(b []byte) error {
+		sent += string(b)
+		return nil
+	}
+	m.Update(tea.WindowSizeMsg{Width: 140, Height: 40})
+
+	// 1. Prefix match: "/ interface ether" + click/insert "ethernet-1/3" -> sends only "net-1/3 "!
+	sent = ""
+	m.FeedVTOutput([]byte("--{ candidate shared default }--[ ]--\r\nA:root@leaf1# / interface ether"))
+	runCmd(m, m.EvaluateContextNow())
+	m.injectCandidateCompletion("ethernet-1/3")
+	if sent != "net-1/3 " {
+		t.Fatalf("prefix completion for '/ interface ether' + 'ethernet-1/3' sent %q, want %q", sent, "net-1/3 ")
+	}
+
+	// 2. Substring filter match: "/ interface 1/3" + insert "ethernet-1/3" -> erases "1/3" (3x DEL) then inserts "ethernet-1/3 "!
+	sent = ""
+	m.FeedVTOutput([]byte("\x1b[2J\x1b[H--{ candidate shared default }--[ ]--\r\nA:root@leaf1# / interface 1/3"))
+	runCmd(m, m.EvaluateContextNow())
+	m.injectCandidateCompletion("ethernet-1/3")
+	if sent != "\x7f\x7f\x7fethernet-1/3 " {
+		t.Fatalf("substring completion for '/ interface 1/3' + 'ethernet-1/3' sent %q, want %q", sent, "\x7f\x7f\x7fethernet-1/3 ")
+	}
+
+	// 3. Case-insensitive substring match on routing policy: "import-policy spine" -> erases "spine" and inserts "IMPORT-SPINE "!
+	sent = ""
+	m.FeedVTOutput([]byte("\x1b[2J\x1b[H--{ candidate shared default }--[ network-instance default protocols bgp group SPINES ]--\r\nA:root@leaf1# import-policy spine"))
+	runCmd(m, m.EvaluateContextNow())
+	m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'1'}, Alt: true})
+	if sent != "\x7f\x7f\x7f\x7f\x7fIMPORT-SPINE " {
+		t.Fatalf("case-insensitive completion for 'import-policy spine' sent %q, want %q", sent, "\x7f\x7f\x7f\x7f\x7fIMPORT-SPINE ")
+	}
+
+	// 4. Trailing space present: "/ interface " -> inserts full "ethernet-1/3 ".
+	sent = ""
+	m.FeedVTOutput([]byte("\x1b[2J\x1b[H--{ candidate shared default }--[ ]--\r\nA:root@leaf1# / interface "))
+	runCmd(m, m.EvaluateContextNow())
+	m.injectCandidateCompletion("ethernet-1/3")
+	if sent != "ethernet-1/3 " {
+		t.Fatalf("trailing-space completion for '/ interface ' sent %q, want %q", sent, "ethernet-1/3 ")
+	}
+
+	// 5. Enum/identityref substring filter: "version v2" + Alt+1 -> erases "v2" and inserts "ospf-v2 "!
+	sent = ""
+	m.FeedVTOutput([]byte("\x1b[2J\x1b[H--{ candidate shared default }--[ network-instance default protocols ospf instance main ]--\r\nA:root@leaf1# version v2"))
+	runCmd(m, m.EvaluateContextNow())
+	m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'1'}, Alt: true})
+	if sent != "\x7f\x7fospf-v2 " {
+		t.Fatalf("enum substring completion for 'version v2' sent %q, want %q", sent, "\x7f\x7fospf-v2 ")
 	}
 }
