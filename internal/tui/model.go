@@ -94,6 +94,9 @@ type Model struct {
 	liveInterface     *model.LiveInterfaceState
 	liveBGP           *model.LiveBGPState
 	liveNI            *model.LiveNetworkInstanceState
+	liveOSPF          *model.LiveOSPFState
+	liveISIS          *model.LiveISISState
+	liveVXLAN         *model.LiveVXLANState
 	liveWatchErr      error
 	liveWatchSynced   bool
 
@@ -102,6 +105,10 @@ type Model struct {
 
 	// Instant fuzzy YANG schema search state (F6 or '/' in HUD).
 	search searchState
+
+	// showAllSchemaNodes toggles whether RO (state-only) children are visible
+	// in Context Overview while in running or candidate mode (default false = Config only).
+	showAllSchemaNodes bool
 
 	// HUD navigation & scroll state.
 	selectedIdx       int
@@ -522,6 +529,11 @@ func (m *Model) handleKeyMsg(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	// Alt+1 .. Alt+9 quick insert candidates directly into PTY stdin even while CLI is focused!
 	if msg.Alt && msg.Type == tea.KeyRunes && len(msg.Runes) == 1 {
 		r := msg.Runes[0]
+		if (r == 'a' || r == 'A') && m.hudOpen && m.layout.ShowHUD {
+			m.showAllSchemaNodes = !m.showAllSchemaNodes
+			m.selectedIdx = 0
+			return m, nil
+		}
 		if (r == '=' || r == '+' || r == ',' || r == '[' || r == '-' || r == '.' || r == ']') && m.hudOpen && m.layout.ShowHUD {
 			baseW := m.layout.RightW
 			if m.hudWidthOverride > 0 {
@@ -605,6 +617,10 @@ func (m *Model) handleHUDKeyMsg(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 				return m, m.forceRefreshCmd()
 			case 'c':
 				return m, m.copyCurrentGNMIPathCmd()
+			case 'a':
+				m.showAllSchemaNodes = !m.showAllSchemaNodes
+				m.selectedIdx = 0
+				return m, nil
 			case '/':
 				m.openSearch()
 				return m, nil
@@ -799,6 +815,11 @@ func (m *Model) handleMouseMsg(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 
 			case hudHitXRayBack:
 				m.popXRayHistory()
+				return m, nil
+
+			case hudHitToggleShowAll:
+				m.showAllSchemaNodes = !m.showAllSchemaNodes
+				m.selectedIdx = 0
 				return m, nil
 			}
 		}
@@ -1362,8 +1383,15 @@ func (m *Model) visibleEnumOptions() []string {
 }
 
 func (m *Model) visibleOverviewChildren() []*model.SchemaNode {
+	out, _ := m.visibleOverviewChildrenWithHiddenCount()
+	return out
+}
+
+// visibleOverviewChildrenWithHiddenCount returns the children to display in Context Overview
+// plus the count of hidden RO (state-only) children when filtering in running/candidate modes.
+func (m *Model) visibleOverviewChildrenWithHiddenCount() ([]*model.SchemaNode, int) {
 	if m.cfg.Schema == nil {
-		return nil
+		return nil, 0
 	}
 	path := m.resolved.SchemaPath
 	if path == "" {
@@ -1371,11 +1399,25 @@ func (m *Model) visibleOverviewChildren() []*model.SchemaNode {
 	}
 	children := m.cfg.Schema.Children(path)
 	if len(children) == 0 {
-		return nil
+		return nil, 0
 	}
-	out := make([]*model.SchemaNode, len(children))
-	copy(out, children)
+
 	stateMode := m.cliCtx.Datastore == model.DatastoreState
+	filterRO := !stateMode && !m.showAllSchemaNodes &&
+		(m.cliCtx.Datastore == model.DatastoreRunning || m.cliCtx.Datastore == model.DatastoreCandidate)
+
+	out := make([]*model.SchemaNode, 0, len(children))
+	hiddenRO := 0
+	for _, ch := range children {
+		if ch == nil {
+			continue
+		}
+		if filterRO && !ch.Config {
+			hiddenRO++
+			continue
+		}
+		out = append(out, ch)
+	}
 	sort.Slice(out, func(i, j int) bool {
 		if stateMode && out[i].Config != out[j].Config {
 			// In state mode, surface RO operational state leaves first.
@@ -1383,7 +1425,7 @@ func (m *Model) visibleOverviewChildren() []*model.SchemaNode {
 		}
 		return out[i].Name < out[j].Name
 	})
-	return out
+	return out, hiddenRO
 }
 
 func (m *Model) findSubinterfaceByName(name string) *model.SubinterfaceInfo {
@@ -1503,6 +1545,18 @@ func (m *Model) LiveBGP() *model.LiveBGPState { return m.liveBGP }
 
 // LiveNetworkInstance returns the latest realtime LiveNetworkInstanceState snapshot, if any.
 func (m *Model) LiveNetworkInstance() *model.LiveNetworkInstanceState { return m.liveNI }
+
+// LiveOSPF returns the latest realtime LiveOSPFState snapshot, if any.
+func (m *Model) LiveOSPF() *model.LiveOSPFState { return m.liveOSPF }
+
+// LiveISIS returns the latest realtime LiveISISState snapshot, if any.
+func (m *Model) LiveISIS() *model.LiveISISState { return m.liveISIS }
+
+// LiveVXLAN returns the latest realtime LiveVXLANState snapshot, if any.
+func (m *Model) LiveVXLAN() *model.LiveVXLANState { return m.liveVXLAN }
+
+// ShowAllSchemaNodes reports whether RO state-only children are shown in running/candidate modes.
+func (m *Model) ShowAllSchemaNodes() bool { return m.showAllSchemaNodes }
 
 // SearchOpen reports whether the instant YANG schema search view is currently open.
 func (m *Model) SearchOpen() bool { return m.search.open }

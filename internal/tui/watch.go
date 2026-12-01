@@ -37,12 +37,42 @@ func detectWatchTarget(schemaPath string, keyValues map[string]string) model.Wat
 			}
 		}
 
+	case norm == "/tunnel-interface" || strings.HasPrefix(norm, "/tunnel-interface/"):
+		ti := strings.TrimSpace(keyValues["tunnel-interface"])
+		if ti != "" && ti != "*" {
+			return model.WatchTarget{
+				Kind:            model.WatchVXLAN,
+				TunnelInterface: ti,
+				VXLANIndex:      strings.TrimSpace(keyValues["vxlan-interface"]),
+			}
+		}
+
 	case norm == "/network-instance/protocols/bgp" || strings.HasPrefix(norm, "/network-instance/protocols/bgp/"):
 		ni := strings.TrimSpace(keyValues["network-instance"])
 		if ni != "" && ni != "*" {
 			return model.WatchTarget{
 				Kind:            model.WatchBGP,
 				NetworkInstance: ni,
+			}
+		}
+
+	case norm == "/network-instance/protocols/ospf" || strings.HasPrefix(norm, "/network-instance/protocols/ospf/"):
+		ni := strings.TrimSpace(keyValues["network-instance"])
+		if ni != "" && ni != "*" {
+			return model.WatchTarget{
+				Kind:            model.WatchOSPF,
+				NetworkInstance: ni,
+				InstanceName:    strings.TrimSpace(keyValues["instance"]),
+			}
+		}
+
+	case norm == "/network-instance/protocols/isis" || strings.HasPrefix(norm, "/network-instance/protocols/isis/"):
+		ni := strings.TrimSpace(keyValues["network-instance"])
+		if ni != "" && ni != "*" {
+			return model.WatchTarget{
+				Kind:            model.WatchISIS,
+				NetworkInstance: ni,
+				InstanceName:    strings.TrimSpace(keyValues["instance"]),
 			}
 		}
 
@@ -139,6 +169,9 @@ func (m *Model) stopWatch() {
 	m.liveInterface = nil
 	m.liveBGP = nil
 	m.liveNI = nil
+	m.liveOSPF = nil
+	m.liveISIS = nil
+	m.liveVXLAN = nil
 	m.liveWatchErr = nil
 	m.liveWatchSynced = false
 }
@@ -158,23 +191,29 @@ func (m *Model) handleWatchUpdateMsg(msg watchUpdateMsg) (tea.Model, tea.Cmd) {
 		if msg.update.Synced {
 			m.liveWatchSynced = true
 		}
+		clearOthers := func() {
+			m.liveInterface = nil
+			m.liveBGP = nil
+			m.liveNI = nil
+			m.liveOSPF = nil
+			m.liveISIS = nil
+			m.liveVXLAN = nil
+		}
 		if msg.update.Interface != nil {
 			cp := *msg.update.Interface
 			if len(msg.update.Interface.LLDPNeighbors) > 0 {
 				cp.LLDPNeighbors = append([]model.LLDPNeighbor(nil), msg.update.Interface.LLDPNeighbors...)
 			}
+			clearOthers()
 			m.liveInterface = &cp
-			m.liveBGP = nil
-			m.liveNI = nil
 		}
 		if msg.update.BGP != nil {
 			cp := *msg.update.BGP
 			if len(msg.update.BGP.Neighbors) > 0 {
 				cp.Neighbors = append([]model.LiveBGPNeighbor(nil), msg.update.BGP.Neighbors...)
 			}
+			clearOthers()
 			m.liveBGP = &cp
-			m.liveInterface = nil
-			m.liveNI = nil
 		}
 		if msg.update.NetworkInstance != nil {
 			cp := *msg.update.NetworkInstance
@@ -184,9 +223,41 @@ func (m *Model) handleWatchUpdateMsg(msg watchUpdateMsg) (tea.Model, tea.Cmd) {
 			if len(msg.update.NetworkInstance.Protocols) > 0 {
 				cp.Protocols = append([]string(nil), msg.update.NetworkInstance.Protocols...)
 			}
+			clearOthers()
 			m.liveNI = &cp
-			m.liveInterface = nil
-			m.liveBGP = nil
+		}
+		if msg.update.OSPF != nil {
+			cp := *msg.update.OSPF
+			if len(msg.update.OSPF.Instances) > 0 {
+				cp.Instances = make([]model.LiveOSPFInstance, len(msg.update.OSPF.Instances))
+				for i, inst := range msg.update.OSPF.Instances {
+					inst.Neighbors = append([]model.LiveOSPFNeighbor(nil), inst.Neighbors...)
+					cp.Instances[i] = inst
+				}
+			}
+			clearOthers()
+			m.liveOSPF = &cp
+		}
+		if msg.update.ISIS != nil {
+			cp := *msg.update.ISIS
+			if len(msg.update.ISIS.Instances) > 0 {
+				cp.Instances = make([]model.LiveISISInstance, len(msg.update.ISIS.Instances))
+				for i, inst := range msg.update.ISIS.Instances {
+					inst.NETs = append([]string(nil), inst.NETs...)
+					inst.Adjacencies = append([]model.LiveISISAdjacency(nil), inst.Adjacencies...)
+					cp.Instances[i] = inst
+				}
+			}
+			clearOthers()
+			m.liveISIS = &cp
+		}
+		if msg.update.VXLAN != nil {
+			cp := *msg.update.VXLAN
+			if len(msg.update.VXLAN.Interfaces) > 0 {
+				cp.Interfaces = append([]model.LiveVXLANInterface(nil), msg.update.VXLAN.Interfaces...)
+			}
+			clearOthers()
+			m.liveVXLAN = &cp
 		}
 	}
 	return m, waitForWatchUpdateCmd(msg.seq, msg.ctx, msg.ch)
@@ -472,6 +543,210 @@ func (m *Model) bgpStateDotAndStyle(sessionState string) (string, lipgloss.Style
 	default:
 		return "✕", m.styles.statusDown
 	}
+}
+
+func (m *Model) ospfStateDotAndStyle(adjState string) (string, lipgloss.Style) {
+	switch strings.ToLower(strings.TrimSpace(adjState)) {
+	case "full":
+		return "●", m.styles.statusUp
+	case "two-way", "2-way", "2way", "exstart", "exchange", "loading", "init", "attempt":
+		return "◯", m.styles.statusWarn
+	default:
+		return "✕", m.styles.statusDown
+	}
+}
+
+func (m *Model) isisStateDotAndStyle(adjState string) (string, lipgloss.Style) {
+	switch strings.ToLower(strings.TrimSpace(adjState)) {
+	case "up":
+		return "●", m.styles.statusUp
+	case "initializing", "init":
+		return "◯", m.styles.statusWarn
+	default:
+		return "✕", m.styles.statusDown
+	}
+}
+
+// buildLiveOSPFCardRows renders the realtime LIVE OSPF instances & color-coded neighbor card.
+func (m *Model) buildLiveOSPFCardRows(w int) []hudRenderedRow {
+	st := m.liveOSPF
+	if st == nil {
+		return nil
+	}
+	var rows []hudRenderedRow
+	add := func(text string) { rows = append(rows, hudRenderedRow{text: text}) }
+
+	badgePlain := "● LIVE"
+	titlePlain := fmt.Sprintf("LIVE OSPF (%s)", emptyFallback(st.NetworkInstance, m.activeWatchTarget.NetworkInstance))
+	if st.InstanceFilter != "" {
+		titlePlain = fmt.Sprintf("LIVE OSPF (%s/%s)", emptyFallback(st.NetworkInstance, m.activeWatchTarget.NetworkInstance), st.InstanceFilter)
+	}
+	left := m.styles.sectionTitle.Render(truncatePlain(titlePlain, max(8, w-len(badgePlain)-1)))
+	right := m.styles.liveBadge.Render(badgePlain)
+	gap := max(1, w-lipgloss.Width(left)-lipgloss.Width(right))
+	add(left + strings.Repeat(" ", gap) + right)
+
+	if len(st.Instances) == 0 {
+		add(m.styles.muted.Render("No OSPF instances configured."))
+		return rows
+	}
+
+	for idx, inst := range st.Instances {
+		if idx > 0 {
+			add("")
+		}
+		ver := emptyFallback(inst.Version, "ospf")
+		rid := emptyFallback(inst.RouterID, "-")
+		admDot := m.styles.statusUp.Render("●")
+		if strings.EqualFold(inst.AdminState, "disable") {
+			admDot = m.styles.statusDown.Render("✕")
+		}
+		hdr := fmt.Sprintf("%s • %s • RID %s", inst.Name, ver, rid)
+		add(admDot + " " + m.styles.valueText.Render(truncatePlain(hdr, max(8, w-2))))
+		add(m.styles.muted.Render(fmt.Sprintf("  Areas: %d  Interfaces: %d  Neighbors: %d", inst.AreaCount, inst.InterfaceCount, len(inst.Neighbors))))
+
+		for _, nb := range inst.Neighbors {
+			dot, stStyle := m.ospfStateDotAndStyle(nb.AdjacencyState)
+			stLbl := emptyFallback(strings.ToLower(nb.AdjacencyState), "down")
+			info := nb.RouterID
+			if nb.InterfaceName != "" {
+				info += " " + nb.InterfaceName
+			}
+			if nb.AreaID != "" {
+				info += " a:" + nb.AreaID
+			}
+			avail := max(8, w-4-len(stLbl)-1)
+			add("  " + stStyle.Render(dot) + " " +
+				m.styles.valueText.Render(padPlainRight(truncatePlain(info, avail), avail)) + " " +
+				stStyle.Render(stLbl))
+		}
+	}
+	return rows
+}
+
+// buildLiveISISCardRows renders the realtime LIVE IS-IS instances & color-coded adjacency card.
+func (m *Model) buildLiveISISCardRows(w int) []hudRenderedRow {
+	st := m.liveISIS
+	if st == nil {
+		return nil
+	}
+	var rows []hudRenderedRow
+	add := func(text string) { rows = append(rows, hudRenderedRow{text: text}) }
+
+	badgePlain := "● LIVE"
+	titlePlain := fmt.Sprintf("LIVE IS-IS (%s)", emptyFallback(st.NetworkInstance, m.activeWatchTarget.NetworkInstance))
+	if st.InstanceFilter != "" {
+		titlePlain = fmt.Sprintf("LIVE IS-IS (%s/%s)", emptyFallback(st.NetworkInstance, m.activeWatchTarget.NetworkInstance), st.InstanceFilter)
+	}
+	left := m.styles.sectionTitle.Render(truncatePlain(titlePlain, max(8, w-len(badgePlain)-1)))
+	right := m.styles.liveBadge.Render(badgePlain)
+	gap := max(1, w-lipgloss.Width(left)-lipgloss.Width(right))
+	add(left + strings.Repeat(" ", gap) + right)
+
+	if len(st.Instances) == 0 {
+		add(m.styles.muted.Render("No IS-IS instances configured."))
+		return rows
+	}
+
+	for idx, inst := range st.Instances {
+		if idx > 0 {
+			add("")
+		}
+		lvl := emptyFallback(inst.LevelCapability, "L1/L2")
+		admDot := m.styles.statusUp.Render("●")
+		if strings.EqualFold(inst.AdminState, "disable") {
+			admDot = m.styles.statusDown.Render("✕")
+		}
+		hdr := fmt.Sprintf("%s • %s • Ifs: %d • Adj: %d", inst.Name, lvl, inst.InterfaceCount, len(inst.Adjacencies))
+		add(admDot + " " + m.styles.valueText.Render(truncatePlain(hdr, max(8, w-2))))
+		if len(inst.NETs) > 0 {
+			add("  " + m.styles.keyLabel.Render("NET: ") + m.styles.codeText.Render(truncatePlain(strings.Join(inst.NETs, ", "), max(8, w-7))))
+		}
+
+		for _, adj := range inst.Adjacencies {
+			dot, stStyle := m.isisStateDotAndStyle(adj.State)
+			stLbl := emptyFallback(strings.ToLower(adj.State), "down")
+			peer := adj.SystemID
+			if adj.Hostname != "" {
+				peer = adj.Hostname
+			}
+			meta := peer
+			if adj.InterfaceName != "" {
+				meta += " " + adj.InterfaceName
+			}
+			if adj.Level != "" {
+				meta += " " + adj.Level
+			}
+			avail := max(8, w-4-len(stLbl)-1)
+			add("  " + stStyle.Render(dot) + " " +
+				m.styles.valueText.Render(padPlainRight(truncatePlain(meta, avail), avail)) + " " +
+				stStyle.Render(stLbl))
+		}
+	}
+	return rows
+}
+
+// buildLiveVXLANCardRows renders the realtime LIVE VXLAN tunnel-interface card.
+func (m *Model) buildLiveVXLANCardRows(w int) []hudRenderedRow {
+	st := m.liveVXLAN
+	if st == nil {
+		return nil
+	}
+	var rows []hudRenderedRow
+	add := func(text string) { rows = append(rows, hudRenderedRow{text: text}) }
+
+	badgePlain := "● LIVE"
+	titlePlain := fmt.Sprintf("LIVE VXLAN (%s)", emptyFallback(st.TunnelInterface, m.activeWatchTarget.TunnelInterface))
+	if st.IndexFilter != "" {
+		titlePlain = fmt.Sprintf("LIVE VXLAN (%s.%s)", emptyFallback(st.TunnelInterface, m.activeWatchTarget.TunnelInterface), st.IndexFilter)
+	}
+	left := m.styles.sectionTitle.Render(truncatePlain(titlePlain, max(8, w-len(badgePlain)-1)))
+	right := m.styles.liveBadge.Render(badgePlain)
+	gap := max(1, w-lipgloss.Width(left)-lipgloss.Width(right))
+	add(left + strings.Repeat(" ", gap) + right)
+
+	if len(st.Interfaces) == 0 {
+		add(m.styles.muted.Render("No vxlan-interfaces configured."))
+		return rows
+	}
+
+	maxShow := min(len(st.Interfaces), 8)
+	for i := 0; i < maxShow; i++ {
+		vi := st.Interfaces[i]
+		dot := "✕"
+		dotStyle := m.styles.statusDown
+		if strings.EqualFold(vi.OperState, "up") {
+			dot = "●"
+			dotStyle = m.styles.statusUp
+		}
+		badge := "[FREE]"
+		badgeStyle := m.styles.badgeFree
+		if vi.NetworkInstance != "" {
+			badge = "[" + truncatePlain(vi.NetworkInstance, 12) + "]"
+			badgeStyle = m.styles.badgeBound
+		}
+		vniPart := fmt.Sprintf("VNI %-7d", vi.IngressVNI)
+		typePart := emptyFallback(vi.Type, "-")
+		leftText := fmt.Sprintf("%s %s %s", vi.Name, strings.TrimSpace(vniPart), typePart)
+		avail := max(8, w-2-len(badge)-1)
+		add(dotStyle.Render(dot) + " " +
+			m.styles.valueText.Render(padPlainRight(truncatePlain(leftText, avail), avail)) + " " +
+			badgeStyle.Render(badge))
+		if vi.SourceIP != "" || vi.OperDownReason != "" {
+			var sub []string
+			if vi.SourceIP != "" {
+				sub = append(sub, "src="+vi.SourceIP)
+			}
+			if vi.OperDownReason != "" {
+				sub = append(sub, "down="+vi.OperDownReason)
+			}
+			add("  " + m.styles.muted.Render(truncatePlain(strings.Join(sub, " • "), max(6, w-2))))
+		}
+	}
+	if len(st.Interfaces) > maxShow {
+		add(m.styles.muted.Render(fmt.Sprintf("  ... (+%d more vxlan-interfaces)", len(st.Interfaces)-maxShow)))
+	}
+	return rows
 }
 
 // formatBps formats a bit-per-second rate cleanly (e.g. "0 bps", "840 kbps", "1.2 Mbps", "10.4 Gbps").

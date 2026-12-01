@@ -108,6 +108,9 @@ const (
 	WatchInterface       WatchKind = "interface"
 	WatchBGP             WatchKind = "bgp"
 	WatchNetworkInstance WatchKind = "network-instance"
+	WatchOSPF            WatchKind = "ospf"
+	WatchISIS            WatchKind = "isis"
+	WatchVXLAN           WatchKind = "vxlan"
 )
 
 // WatchTarget identifies an SR Linux object or subtree to watch in realtime via gNMI Subscribe.
@@ -115,6 +118,9 @@ type WatchTarget struct {
 	Kind            WatchKind
 	InterfaceName   string // e.g. "ethernet-1/1" (base interface name without .subif)
 	NetworkInstance string // e.g. "default", "vrf-cust"
+	InstanceName    string // optional OSPF/IS-IS instance name (empty = all instances in NI)
+	TunnelInterface string // e.g. "vxlan1"
+	VXLANIndex      string // optional vxlan-interface index (e.g. "100")
 }
 
 // LLDPNeighbor summarizes one live LLDP neighbor learned on an interface.
@@ -188,12 +194,92 @@ type LiveNetworkInstanceState struct {
 	UpdatedAt   time.Time
 }
 
+// LiveOSPFNeighbor summarizes one live OSPF neighbor adjacency.
+type LiveOSPFNeighbor struct {
+	RouterID       string
+	Address        string
+	AreaID         string
+	InterfaceName  string
+	AdjacencyState string
+	Priority       uint8
+}
+
+// LiveOSPFInstance summarizes one OSPF instance inside a network-instance.
+type LiveOSPFInstance struct {
+	Name           string
+	Version        string
+	AdminState     string
+	RouterID       string
+	AreaCount      int
+	InterfaceCount int
+	Neighbors      []LiveOSPFNeighbor
+}
+
+// LiveOSPFState holds realtime OSPF state for a network-instance (or single OSPF instance).
+type LiveOSPFState struct {
+	NetworkInstance string
+	InstanceFilter  string
+	Instances       []LiveOSPFInstance
+	UpdatedAt       time.Time
+}
+
+// LiveISISAdjacency summarizes one live IS-IS neighbor adjacency.
+type LiveISISAdjacency struct {
+	SystemID      string
+	Hostname      string
+	InterfaceName string
+	Level         string
+	State         string
+	HoldTime      uint16
+}
+
+// LiveISISInstance summarizes one IS-IS instance inside a network-instance.
+type LiveISISInstance struct {
+	Name            string
+	AdminState      string
+	NETs            []string
+	LevelCapability string
+	InterfaceCount  int
+	Adjacencies     []LiveISISAdjacency
+}
+
+// LiveISISState holds realtime IS-IS state for a network-instance (or single IS-IS instance).
+type LiveISISState struct {
+	NetworkInstance string
+	InstanceFilter  string
+	Instances       []LiveISISInstance
+	UpdatedAt       time.Time
+}
+
+// LiveVXLANInterface summarizes one vxlan-interface entry under a tunnel-interface.
+type LiveVXLANInterface struct {
+	Index           string
+	Name            string // e.g. "vxlan1.100"
+	Type            string // "bridged" or "routed"
+	OperState       string
+	OperDownReason  string
+	IngressVNI      uint32
+	SourceIP        string
+	NetworkInstance string
+}
+
+// LiveVXLANState holds realtime VXLAN tunnel-interface operational state.
+type LiveVXLANState struct {
+	TunnelInterface string
+	IndexFilter     string
+	Interfaces      []LiveVXLANInterface
+	UpdatedAt       time.Time
+}
+
 // LiveUpdate carries a snapshot update (or stream error) pushed by DataProvider.Watch.
 type LiveUpdate struct {
 	Target          WatchTarget
 	Interface       *LiveInterfaceState
 	BGP             *LiveBGPState
 	NetworkInstance *LiveNetworkInstanceState
+	OSPF            *LiveOSPFState
+	ISIS            *LiveISISState
+	VXLAN           *LiveVXLANState
 	Synced          bool
 	Err             error
 }

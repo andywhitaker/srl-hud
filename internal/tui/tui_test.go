@@ -2221,3 +2221,138 @@ func TestFuzzyYANGSearchEnumCardPostCommitAndLiveVRF(t *testing.T) {
 		}
 	}
 }
+
+func TestProtocolCardsOSPFISISVXLANAndROFilterToggle(t *testing.T) {
+	dp := newMockDataProvider()
+	dp.watchFn = func(ctx context.Context, target model.WatchTarget) (<-chan model.LiveUpdate, error) {
+		ch := make(chan model.LiveUpdate, 1)
+		switch target.Kind {
+		case model.WatchOSPF:
+			ch <- model.LiveUpdate{
+				Target: target,
+				Synced: true,
+				OSPF: &model.LiveOSPFState{
+					NetworkInstance: target.NetworkInstance,
+					InstanceFilter:  target.InstanceName,
+					Instances: []model.LiveOSPFInstance{{
+						Name: "main", Version: "ospf-v2", AdminState: "enable", RouterID: "10.255.0.1",
+						AreaCount: 1, InterfaceCount: 2,
+						Neighbors: []model.LiveOSPFNeighbor{{RouterID: "10.255.0.2", AreaID: "0.0.0.0", InterfaceName: "ethernet-1/1.0", AdjacencyState: "full"}},
+					}},
+				},
+			}
+		case model.WatchISIS:
+			ch <- model.LiveUpdate{
+				Target: target,
+				Synced: true,
+				ISIS: &model.LiveISISState{
+					NetworkInstance: target.NetworkInstance,
+					InstanceFilter:  target.InstanceName,
+					Instances: []model.LiveISISInstance{{
+						Name: "underlay", AdminState: "enable", LevelCapability: "L2", NETs: []string{"49.0001.0102.5500.0001.00"},
+						InterfaceCount: 2,
+						Adjacencies:    []model.LiveISISAdjacency{{SystemID: "0102.5500.0002", Hostname: "spine1", InterfaceName: "ethernet-1/1.0", Level: "L2", State: "up"}},
+					}},
+				},
+			}
+		case model.WatchVXLAN:
+			ch <- model.LiveUpdate{
+				Target: target,
+				Synced: true,
+				VXLAN: &model.LiveVXLANState{
+					TunnelInterface: target.TunnelInterface,
+					IndexFilter:     target.VXLANIndex,
+					Interfaces: []model.LiveVXLANInterface{{
+						Index: "100", Name: "vxlan1.100", Type: "bridged", OperState: "up",
+						IngressVNI: 10100, SourceIP: "use-system-ipv4-address", NetworkInstance: "mac-vrf-100",
+					}},
+				},
+			}
+		}
+		close(ch)
+		return ch, nil
+	}
+
+	// Extend mock schema with ospf, isis, and tunnel-interface nodes.
+	sc := newMockSchema()
+	sc.nodes["/network-instance/protocols/ospf"] = &model.SchemaNode{Path: "/network-instance/protocols/ospf", Name: "ospf", Kind: model.NodeKindContainer, Config: true}
+	sc.nodes["/network-instance/protocols/ospf/instance"] = &model.SchemaNode{Path: "/network-instance/protocols/ospf/instance", Name: "instance", Kind: model.NodeKindList, Keys: []string{"name"}, Config: true}
+	sc.nodes["/network-instance/protocols/isis"] = &model.SchemaNode{Path: "/network-instance/protocols/isis", Name: "isis", Kind: model.NodeKindContainer, Config: true}
+	sc.nodes["/network-instance/protocols/isis/instance"] = &model.SchemaNode{Path: "/network-instance/protocols/isis/instance", Name: "instance", Kind: model.NodeKindList, Keys: []string{"name"}, Config: true}
+	sc.nodes["/tunnel-interface"] = &model.SchemaNode{Path: "/tunnel-interface", Name: "tunnel-interface", Kind: model.NodeKindList, Keys: []string{"name"}, Config: true}
+	sc.nodes["/tunnel-interface/vxlan-interface"] = &model.SchemaNode{Path: "/tunnel-interface/vxlan-interface", Name: "vxlan-interface", Kind: model.NodeKindList, Keys: []string{"index"}, Config: true}
+
+	m, err := NewModel(Config{Schema: sc, Data: dp, InitialHUDOpen: true, ColorMode: "256"})
+	if err != nil {
+		t.Fatalf("NewModel: %v", err)
+	}
+	m.Update(tea.WindowSizeMsg{Width: 140, Height: 40})
+
+	// 1. OSPF Live Card
+	m.FeedVTOutput([]byte("--{ running }--[ network-instance default protocols ospf instance main ]--\r\nA:root@leaf1# "))
+	runCmd(m, m.EvaluateContextNow())
+	if m.ActiveWatchTarget().Kind != model.WatchOSPF || m.LiveOSPF() == nil {
+		t.Fatalf("expected WatchOSPF(default/main), got target=%+v live=%+v", m.ActiveWatchTarget(), m.LiveOSPF())
+	}
+	ospfView := parser.StripANSI(m.View())
+	for _, want := range []string{"LIVE OSPF (default/main)", "ospf-v2", "10.255.0.2", "full"} {
+		if !strings.Contains(ospfView, want) {
+			t.Errorf("OSPF card missing %q:\n%s", want, ospfView)
+		}
+	}
+
+	// 2. IS-IS Live Card
+	m.FeedVTOutput([]byte("\x1b[2J\x1b[H--{ running }--[ network-instance default protocols isis instance underlay ]--\r\nA:root@leaf1# "))
+	runCmd(m, m.EvaluateContextNow())
+	if m.ActiveWatchTarget().Kind != model.WatchISIS || m.LiveISIS() == nil {
+		t.Fatalf("expected WatchISIS(default/underlay), got target=%+v live=%+v", m.ActiveWatchTarget(), m.LiveISIS())
+	}
+	isisView := parser.StripANSI(m.View())
+	for _, want := range []string{"LIVE IS-IS (default/underlay)", "49.0001.0102.5500.0001.00", "spine1", "L2"} {
+		if !strings.Contains(isisView, want) {
+			t.Errorf("IS-IS card missing %q:\n%s", want, isisView)
+		}
+	}
+
+	// 3. VXLAN Tunnel-Interface Live Card
+	m.FeedVTOutput([]byte("\x1b[2J\x1b[H--{ running }--[ tunnel-interface vxlan1 vxlan-interface 100 ]--\r\nA:root@leaf1# "))
+	runCmd(m, m.EvaluateContextNow())
+	if m.ActiveWatchTarget().Kind != model.WatchVXLAN || m.LiveVXLAN() == nil {
+		t.Fatalf("expected WatchVXLAN(vxlan1.100), got target=%+v live=%+v", m.ActiveWatchTarget(), m.LiveVXLAN())
+	}
+	vxlanView := parser.StripANSI(m.View())
+	for _, want := range []string{"LIVE VXLAN (vxlan1.100)", "VNI 10100", "bridged", "[mac-vrf-100]"} {
+		if !strings.Contains(vxlanView, want) {
+			t.Errorf("VXLAN card missing %q:\n%s", want, vxlanView)
+		}
+	}
+
+	// 4. Smart RO state-only filtering in running/candidate modes + View All toggle ('a' / Alt+A / click).
+	m.FeedVTOutput([]byte("\x1b[2J\x1b[H--{ candidate shared default }--[ interface ethernet-1/1 ]--\r\nA:root@leaf1# "))
+	runCmd(m, m.EvaluateContextNow())
+	children, hidden := m.visibleOverviewChildrenWithHiddenCount()
+	if hidden != 1 {
+		t.Fatalf("expected 1 hidden RO child (oper-state) in candidate mode, got hidden=%d children=%d", hidden, len(children))
+	}
+	for _, ch := range children {
+		if !ch.Config {
+			t.Fatalf("RO child %q should be hidden by default in candidate mode", ch.Name)
+		}
+	}
+	if !strings.Contains(parser.StripANSI(m.View()), "[+1 RO · a]") {
+		t.Fatalf("expected [+1 RO · a] toggle badge in candidate view")
+	}
+
+	// Alt+A toggles View All ON -> oper-state now visible and badge switches to [Hide RO · a].
+	m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'a'}, Alt: true})
+	if !m.ShowAllSchemaNodes() {
+		t.Fatalf("expected Alt+A to enable ShowAllSchemaNodes")
+	}
+	childrenAll, hiddenAll := m.visibleOverviewChildrenWithHiddenCount()
+	if hiddenAll != 0 || len(childrenAll) != len(children)+1 {
+		t.Fatalf("expected all children visible after Alt+A, got hidden=%d len=%d", hiddenAll, len(childrenAll))
+	}
+	if !strings.Contains(parser.StripANSI(m.View()), "[Hide RO · a]") {
+		t.Fatalf("expected [Hide RO · a] badge when ShowAllSchemaNodes is true")
+	}
+}

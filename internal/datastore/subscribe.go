@@ -53,6 +53,12 @@ func (p *GNMIProvider) Watch(ctx context.Context, target model.WatchTarget) (<-c
 			p.runBGPWatch(ctx, normalized, ch)
 		case model.WatchNetworkInstance:
 			p.runNetworkInstanceWatch(ctx, normalized, ch)
+		case model.WatchOSPF:
+			p.runOSPFWatch(ctx, normalized, ch)
+		case model.WatchISIS:
+			p.runISISWatch(ctx, normalized, ch)
+		case model.WatchVXLAN:
+			p.runVXLANWatch(ctx, normalized, ch)
 		}
 	}()
 
@@ -69,12 +75,21 @@ func normalizeWatchTarget(target model.WatchTarget) (model.WatchTarget, error) {
 		}
 		out.InterfaceName = name
 		return out, nil
-	case model.WatchBGP, model.WatchNetworkInstance:
+	case model.WatchBGP, model.WatchNetworkInstance, model.WatchOSPF, model.WatchISIS:
 		ni := strings.TrimSpace(target.NetworkInstance)
 		if ni == "" {
 			return model.WatchTarget{}, fmt.Errorf("watch %s target requires non-empty NetworkInstance", target.Kind)
 		}
 		out.NetworkInstance = ni
+		out.InstanceName = strings.TrimSpace(target.InstanceName)
+		return out, nil
+	case model.WatchVXLAN:
+		ti := strings.TrimSpace(target.TunnelInterface)
+		if ti == "" {
+			return model.WatchTarget{}, fmt.Errorf("watch vxlan target requires non-empty TunnelInterface")
+		}
+		out.TunnelInterface = ti
+		out.VXLANIndex = strings.TrimSpace(target.VXLANIndex)
 		return out, nil
 	default:
 		return model.WatchTarget{}, fmt.Errorf("unsupported watch target kind %q", target.Kind)

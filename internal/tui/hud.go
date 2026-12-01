@@ -20,6 +20,7 @@ const (
 	hudHitInspectSchema
 	hudHitCopyGNMI
 	hudHitXRayBack
+	hudHitToggleShowAll
 )
 
 // hudHit records a clickable row in the rendered right HUD content.
@@ -722,7 +723,7 @@ func (m *Model) buildOverviewRows(w int) []hudRenderedRow {
 		add(modeLine, hudHit{})
 	}
 
-	// Realtime gNMI Subscribe Live State Card (Interface, BGP, or VRF) pinned at top above CHILDREN.
+	// Realtime gNMI Subscribe Live State Card (Interface, BGP, OSPF, IS-IS, VXLAN, or VRF) pinned at top above CHILDREN.
 	if m.liveInterface != nil {
 		add(m.styles.subtleRule.Render(strings.Repeat("─", w)), hudHit{})
 		rows = append(rows, m.buildLiveInterfaceCardRows(w)...)
@@ -730,6 +731,18 @@ func (m *Model) buildOverviewRows(w int) []hudRenderedRow {
 	} else if m.liveBGP != nil {
 		add(m.styles.subtleRule.Render(strings.Repeat("─", w)), hudHit{})
 		rows = append(rows, m.buildLiveBGPCardRows(w)...)
+		add(m.styles.subtleRule.Render(strings.Repeat("─", w)), hudHit{})
+	} else if m.liveOSPF != nil {
+		add(m.styles.subtleRule.Render(strings.Repeat("─", w)), hudHit{})
+		rows = append(rows, m.buildLiveOSPFCardRows(w)...)
+		add(m.styles.subtleRule.Render(strings.Repeat("─", w)), hudHit{})
+	} else if m.liveISIS != nil {
+		add(m.styles.subtleRule.Render(strings.Repeat("─", w)), hudHit{})
+		rows = append(rows, m.buildLiveISISCardRows(w)...)
+		add(m.styles.subtleRule.Render(strings.Repeat("─", w)), hudHit{})
+	} else if m.liveVXLAN != nil {
+		add(m.styles.subtleRule.Render(strings.Repeat("─", w)), hudHit{})
+		rows = append(rows, m.buildLiveVXLANCardRows(w)...)
 		add(m.styles.subtleRule.Render(strings.Repeat("─", w)), hudHit{})
 	} else if m.liveNI != nil {
 		add(m.styles.subtleRule.Render(strings.Repeat("─", w)), hudHit{})
@@ -753,16 +766,46 @@ func (m *Model) buildOverviewRows(w int) []hudRenderedRow {
 		add(m.styles.muted.Render("Navigate SR Linux CLI or click any line to X-Ray."), hudHit{})
 	}
 
-	// Child YANG nodes.
-	children := m.visibleOverviewChildren()
-	if len(children) > 0 {
+	// Child YANG nodes (hides RO state-only nodes by default in running/candidate modes with clickable toggle).
+	children, hiddenRO := m.visibleOverviewChildrenWithHiddenCount()
+	totalROInNode := hiddenRO
+	if m.showAllSchemaNodes && (m.cliCtx.Datastore == model.DatastoreRunning || m.cliCtx.Datastore == model.DatastoreCandidate) {
+		for _, ch := range children {
+			if !ch.Config {
+				totalROInNode++
+			}
+		}
+	}
+	if len(children) > 0 || hiddenRO > 0 {
 		add("", hudHit{})
 		add(m.styles.subtleRule.Render(strings.Repeat("─", w)), hudHit{})
-		childHdr := fmt.Sprintf("CHILDREN (%d) • Click/Enter X-Ray", len(children))
-		if m.cliCtx.Datastore == model.DatastoreState {
-			childHdr = fmt.Sprintf("CHILDREN (%d • RO first) • Click/Enter X-Ray", len(children))
+
+		isConfigMode := m.cliCtx.Datastore == model.DatastoreRunning || m.cliCtx.Datastore == model.DatastoreCandidate
+		if isConfigMode && totalROInNode > 0 {
+			var togglePlain string
+			var leftTitle string
+			if m.showAllSchemaNodes {
+				leftTitle = fmt.Sprintf("CHILDREN (%d • All)", len(children))
+				togglePlain = "[Hide RO · a]"
+			} else {
+				leftTitle = fmt.Sprintf("CHILDREN (%d)", len(children))
+				togglePlain = fmt.Sprintf("[+%d RO · a]", hiddenRO)
+			}
+			left := m.styles.sectionTitle.Render(truncatePlain(leftTitle, max(8, w-len(togglePlain)-1)))
+			right := m.styles.backBadge.Render(togglePlain)
+			gap := max(1, w-lipgloss.Width(left)-lipgloss.Width(right))
+			add(left+strings.Repeat(" ", gap)+right, hudHit{kind: hudHitToggleShowAll})
+		} else {
+			childHdr := fmt.Sprintf("CHILDREN (%d) • Click/Enter X-Ray", len(children))
+			if m.cliCtx.Datastore == model.DatastoreState {
+				childHdr = fmt.Sprintf("CHILDREN (%d • RO first) • Click/Enter X-Ray", len(children))
+			}
+			add(m.styles.sectionTitle.Render(truncatePlain(childHdr, w)), hudHit{})
 		}
-		add(m.styles.sectionTitle.Render(truncatePlain(childHdr, w)), hudHit{})
+
+		if len(children) == 0 && hiddenRO > 0 {
+			add(m.styles.muted.Render(truncatePlain(fmt.Sprintf("%d RO state items hidden — click header or press 'a'", hiddenRO), w)), hudHit{kind: hudHitToggleShowAll})
+		}
 
 		sel := clampIndex(m.selectedIdx, len(children))
 		for i, ch := range children {
