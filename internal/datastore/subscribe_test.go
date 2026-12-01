@@ -1068,3 +1068,49 @@ func TestLiveSRLinuxSubscribe(t *testing.T) {
 	}
 	bgpCustCancel()
 }
+
+func TestNIWatchStateMultiProtocolsDiscovery(t *testing.T) {
+	st := newNIWatchState("default")
+	notif := &gnmi.Notification{
+		Update: []*gnmi.Update{
+			{
+				Path: niPath("default", "protocols"),
+				Val: &gnmi.TypedValue{
+					Value: &gnmi.TypedValue_JsonIetfVal{
+						JsonIetfVal: []byte(`{
+							"srl_nokia-network-instance:bgp": {"router-id": "10.255.0.1", "autonomous-system": 65001},
+							"srl_nokia-ospf:ospf": {"instance": [{"name": "test", "admin-state": "enable", "version": "ospf-v2"}]},
+							"srl_nokia-isis:isis": {"instance": []},
+							"srl_nokia-bgp-evpn:bgp-evpn": {"bgp-instance": [{"id": 1}]}
+						}`),
+					},
+				},
+			},
+			{
+				Path: niPath("default", "static-routes"),
+				Val: &gnmi.TypedValue{
+					Value: &gnmi.TypedValue_JsonIetfVal{
+						JsonIetfVal: []byte(`{"route": [{"prefix": "0.0.0.0/0"}]}`),
+					},
+				},
+			},
+		},
+	}
+
+	if !st.applyNotification(notif) {
+		t.Fatalf("expected applyNotification to report changes")
+	}
+	snap := st.snapshot()
+	if snap.RouterID != "10.255.0.1" {
+		t.Fatalf("RouterID = %q, want 10.255.0.1", snap.RouterID)
+	}
+	want := []string{"BGP", "EVPN", "OSPF", "STATIC"}
+	if len(snap.Protocols) != len(want) {
+		t.Fatalf("Protocols = %v, want %v", snap.Protocols, want)
+	}
+	for i := range want {
+		if snap.Protocols[i] != want[i] {
+			t.Fatalf("Protocols[%d] = %q, want %q (all=%v)", i, snap.Protocols[i], want[i], snap.Protocols)
+		}
+	}
+}

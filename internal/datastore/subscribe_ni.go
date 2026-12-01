@@ -137,6 +137,27 @@ func (p *GNMIProvider) seedNetworkInstanceSnapshot(ctx context.Context, state *n
 		}
 	}
 
+	// Fetch pure CONFIG for /protocols and /static-routes to discover all configured
+	// routing protocols (BGP, OSPF, IS-IS, BGP-EVPN, BGP-VPN, static-routes, etc.)
+	// without touching large operational RIB/LSDB state subtrees.
+	protoPaths := []*gnmi.Path{
+		niPath(state.name, "protocols"),
+		niPath(state.name, "static-routes"),
+	}
+	if pr, perr := p.gnmiGet(snapCtx, protoPaths, gnmi.GetRequest_CONFIG); perr == nil && pr != nil {
+		for _, n := range pr.GetNotification() {
+			state.applyNotification(n)
+		}
+	} else if perr != nil && !isAuthError(perr) {
+		for _, single := range protoPaths {
+			if sr, serr := p.gnmiGet(snapCtx, []*gnmi.Path{single}, gnmi.GetRequest_CONFIG); serr == nil && sr != nil {
+				for _, n := range sr.GetNotification() {
+					state.applyNotification(n)
+				}
+			}
+		}
+	}
+
 	// Enrich bound subinterfaces with live oper-state and primary IPv4 from ListInterfaces.
 	if len(state.interfaces) > 0 {
 		if ifaces, lerr := p.ListInterfaces(snapCtx); lerr == nil {
@@ -171,6 +192,27 @@ func niPath(ni string, tail ...string) *gnmi.Path {
 }
 
 func buildNetworkInstanceSubscribeRequest(ni string, mode gnmi.SubscriptionMode) *gnmi.SubscribeRequest {
+	ospfInstPath := &gnmi.Path{Elem: []*gnmi.PathElem{
+		{Name: "network-instance", Key: map[string]string{"name": ni}},
+		{Name: "protocols"},
+		{Name: "ospf"},
+		{Name: "instance", Key: map[string]string{"name": "*"}},
+		{Name: "admin-state"},
+	}}
+	isisInstPath := &gnmi.Path{Elem: []*gnmi.PathElem{
+		{Name: "network-instance", Key: map[string]string{"name": ni}},
+		{Name: "protocols"},
+		{Name: "isis"},
+		{Name: "instance", Key: map[string]string{"name": "*"}},
+		{Name: "admin-state"},
+	}}
+	evpnInstPath := &gnmi.Path{Elem: []*gnmi.PathElem{
+		{Name: "network-instance", Key: map[string]string{"name": ni}},
+		{Name: "protocols"},
+		{Name: "bgp-evpn"},
+		{Name: "bgp-instance", Key: map[string]string{"id": "*"}},
+		{Name: "admin-state"},
+	}}
 	return &gnmi.SubscribeRequest{
 		Request: &gnmi.SubscribeRequest_Subscribe{
 			Subscribe: &gnmi.SubscriptionList{
@@ -183,6 +225,10 @@ func buildNetworkInstanceSubscribeRequest(ni string, mode gnmi.SubscriptionMode)
 					{Path: niPath(ni, "description"), Mode: mode},
 					{Path: niPath(ni, "interface"), Mode: mode},
 					{Path: niPath(ni, "protocols", "bgp", "router-id"), Mode: mode},
+					{Path: niPath(ni, "protocols", "bgp", "admin-state"), Mode: mode},
+					{Path: ospfInstPath, Mode: mode},
+					{Path: isisInstPath, Mode: mode},
+					{Path: evpnInstPath, Mode: mode},
 				},
 			},
 		},
@@ -388,11 +434,19 @@ func (s *niWatchState) applyUpdate(elems []*gnmi.PathElem, val *gnmi.TypedValue)
 			return true
 		}
 	case "protocols":
+		if len(rel) == 1 {
+			if raw := decodeTypedValueJSON(val); raw != nil {
+				if pm, ok := raw.(map[string]any); ok {
+					return s.applyProtocolsMap(pm)
+				}
+			}
+			return false
+		}
 		if len(rel) >= 2 {
 			protoName := stripModulePrefix(rel[1].GetName())
 			changed := false
-			if protoName != "" && !s.protocols[strings.ToUpper(protoName)] {
-				s.protocols[strings.ToUpper(protoName)] = true
+			if label := formatNIProtocolLabel(protoName); label != "" && !s.protocols[label] {
+				s.protocols[label] = true
 				changed = true
 			}
 			if protoName == "bgp" && len(rel) >= 3 && stripModulePrefix(rel[2].GetName()) == "router-id" {
@@ -403,8 +457,92 @@ func (s *niWatchState) applyUpdate(elems []*gnmi.PathElem, val *gnmi.TypedValue)
 			}
 			return changed
 		}
+	case "static-routes":
+		if raw := decodeTypedValueJSON(val); raw != nil {
+			if sm, ok := raw.(map[string]any); ok && len(jsonSliceOfMaps(sm, "route")) > 0 {
+				if !s.protocols["STATIC"] {
+					s.protocols["STATIC"] = true
+					return true
+				}
+			}
+		}
 	}
 	return false
+}
+
+func formatNIProtocolLabel(raw string) string {
+	clean := strings.ToLower(strings.TrimSpace(stripModulePrefix(raw)))
+	switch clean {
+	case "":
+		return ""
+	case "isis":
+		return "IS-IS"
+	case "bgp-evpn":
+		return "EVPN"
+	case "bgp-vpn":
+		return "BGP-VPN"
+	case "static-routes":
+		return "STATIC"
+	default:
+		return strings.ToUpper(clean)
+	}
+}
+
+func (s *niWatchState) applyProtocolsMap(protos map[string]any) bool {
+	if len(protos) == 0 {
+		return false
+	}
+	changed := false
+	for rawK, rawV := range protos {
+		clean := strings.ToLower(stripModulePrefix(rawK))
+		if clean == "" || rawV == nil {
+			continue
+		}
+		// Unwrap nested "protocols" wrapper if SR Linux wrapped the JSON object.
+		if clean == "protocols" {
+			if nested, ok := rawV.(map[string]any); ok {
+				if s.applyProtocolsMap(nested) {
+					changed = true
+				}
+			}
+			continue
+		}
+		pm, isMap := rawV.(map[string]any)
+		if isMap {
+			if len(pm) == 0 {
+				continue
+			}
+			// For instance-based protocols (OSPF, IS-IS, BGP-EVPN, BGP-VPN),
+			// require at least one configured instance before listing the protocol.
+			if clean == "ospf" || clean == "isis" {
+				insts := jsonSliceOfMaps(pm, "instance")
+				if len(insts) == 0 {
+					continue
+				}
+				if clean == "ospf" && s.routerID == "" {
+					if rid := jsonString(insts[0], "router-id"); rid != "" {
+						s.routerID = rid
+						changed = true
+					}
+				}
+			} else if clean == "bgp-evpn" || clean == "bgp-vpn" {
+				if len(jsonSliceOfMaps(pm, "bgp-instance")) == 0 {
+					continue
+				}
+			} else if clean == "bgp" {
+				if rid := jsonString(pm, "router-id"); rid != "" && rid != s.routerID {
+					s.routerID = rid
+					changed = true
+				}
+			}
+		}
+		label := formatNIProtocolLabel(clean)
+		if label != "" && !s.protocols[label] {
+			s.protocols[label] = true
+			changed = true
+		}
+	}
+	return changed
 }
 
 func (s *niWatchState) applyNIObject(m map[string]any) bool {
@@ -434,28 +572,14 @@ func (s *niWatchState) applyNIObject(m map[string]any) bool {
 		}
 	}
 	if protos := jsonMap(m, "protocols"); len(protos) > 0 {
-		for rawK, rawV := range protos {
-			clean := stripModulePrefix(rawK)
-			if clean == "" || rawV == nil {
-				continue
-			}
-			// Ignore empty protocol containers.
-			if pm, isMap := rawV.(map[string]any); isMap && len(pm) == 0 {
-				continue
-			}
-			label := strings.ToUpper(clean)
-			if !s.protocols[label] {
-				s.protocols[label] = true
-				changed = true
-			}
-			if clean == "bgp" {
-				if bgpMap, ok := rawV.(map[string]any); ok {
-					if rid := jsonString(bgpMap, "router-id"); rid != "" && rid != s.routerID {
-						s.routerID = rid
-						changed = true
-					}
-				}
-			}
+		if s.applyProtocolsMap(protos) {
+			changed = true
+		}
+	}
+	if sr := jsonMap(m, "static-routes"); len(sr) > 0 && len(jsonSliceOfMaps(sr, "route")) > 0 {
+		if !s.protocols["STATIC"] {
+			s.protocols["STATIC"] = true
+			changed = true
 		}
 	}
 	return changed
