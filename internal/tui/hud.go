@@ -1111,7 +1111,7 @@ func (m *Model) buildOverviewRows(w int) []hudRenderedRow {
 				nameStyle = m.styles.childConfigured
 				badgeStyle = m.styles.badgeConfig
 			} else {
-				iconStyle = m.styles.muted
+				iconStyle = m.styles.badgeConfigDim
 				nameStyle = m.styles.childUnconfigured
 				badgeStyle = m.styles.badgeConfigDim
 			}
