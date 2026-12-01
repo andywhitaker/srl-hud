@@ -19,6 +19,8 @@ import (
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/status"
+
+	"srl-hud/internal/model"
 )
 
 const (
@@ -41,6 +43,10 @@ type Config struct {
 	UseTLS             bool
 	InsecureSkipVerify bool
 	CacheTTL           time.Duration
+	// Schema optionally supplies the compiled YANG SchemaIndex so list-key
+	// wildcard/scoped path queries derive keys directly from YANG definitions
+	// before falling back to model.DefaultListPrimaryKey.
+	Schema model.SchemaIndex
 }
 
 // Discover connects to an SR Linux gNMI endpoint (auto-discovering local Unix sockets

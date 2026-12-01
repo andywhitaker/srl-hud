@@ -23,26 +23,6 @@ var listSecondaryKeys = map[string]map[string]bool{
 	},
 }
 
-// knownAncestorsWithWildcard defines normalized ancestor list segments that should carry
-// wildcard keys when building generic leafref target queries.
-var knownListNodes = map[string]string{
-	"interface":        "name",
-	"subinterface":     "index",
-	"network-instance": "name",
-	"policy":           "name",
-	"prefix-set":       "name",
-	"group":            "group-name",
-	"neighbor":         "peer-address",
-	"acl-filter":       "name",
-	"ipv4-filter":      "name",
-	"ipv6-filter":      "name",
-	"tunnel-interface": "name",
-	"vxlan-interface":  "index",
-	"instance":         "name",
-	"area":             "area-id",
-	"statement":        "name",
-}
-
 var (
 	ethHeadRe    = regexp.MustCompile(`^(?:ethernet|eth)-\d+$`)
 	digitOrSubRe = regexp.MustCompile(`^\d+(?:\.\d+)?$`)
@@ -354,21 +334,31 @@ func stripModulePrefix(s string) string {
 // for unscoped ancestor list segments. The terminal list segment itself is left unkeyed
 // so SR Linux gNMI returns all entries in that list.
 func buildScopedParentPath(parentPathStr string, scopeKeys map[string]string) *gnmi.Path {
+	return buildScopedParentPathWithSchema(parentPathStr, scopeKeys, nil)
+}
+
+func buildScopedParentPathWithSchema(parentPathStr string, scopeKeys map[string]string, schema model.SchemaIndex) *gnmi.Path {
 	trimmed := strings.Trim(parentPathStr, "/")
 	if trimmed == "" {
 		return &gnmi.Path{}
 	}
 	parts := strings.Split(trimmed, "/")
 	elems := make([]*gnmi.PathElem, 0, len(parts))
+	schemaPrefix := ""
 	for i, p := range parts {
 		p = stripModulePrefix(p)
+		schemaPrefix += "/" + p
 		elem := &gnmi.PathElem{Name: p}
 		// Add concrete scope key or wildcard key on ancestor list nodes only
 		// (excluding the terminal list itself).
 		if i < len(parts)-1 {
+			keyLeaf, isList := resolveAncestorKeyLeaf(schemaPrefix, p, schema)
 			if scopeVal := strings.TrimSpace(scopeKeys[p]); scopeVal != "" {
-				elem.Key = map[string]string{ancestorKeyLeaf(p): scopeVal}
-			} else if keyLeaf, ok := knownListNodes[p]; ok {
+				if keyLeaf == "" {
+					keyLeaf = "name"
+				}
+				elem.Key = map[string]string{keyLeaf: scopeVal}
+			} else if isList && keyLeaf != "" {
 				elem.Key = map[string]string{keyLeaf: "*"}
 			}
 		}
@@ -378,13 +368,26 @@ func buildScopedParentPath(parentPathStr string, scopeKeys map[string]string) *g
 }
 
 func ancestorKeyLeaf(listName string) string {
-	if k, ok := knownListNodes[listName]; ok {
-		return k
-	}
 	if k, ok := model.DefaultListPrimaryKey(listName); ok {
 		return k
 	}
 	return "name"
+}
+
+func resolveAncestorKeyLeaf(schemaPath, listName string, schema model.SchemaIndex) (string, bool) {
+	if schema != nil {
+		if node, ok := schema.Lookup(schemaPath); ok && node != nil {
+			if node.IsList() && len(node.Keys) > 0 {
+				return node.Keys[0], true
+			}
+			// Schema knows this ancestor is NOT a list (it's a container).
+			return "", false
+		}
+	}
+	if k, ok := model.DefaultListPrimaryKey(listName); ok {
+		return k, true
+	}
+	return "", false
 }
 
 // buildWildcardParentPath constructs a gNMI path for a normalized list path

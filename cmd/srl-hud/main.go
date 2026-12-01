@@ -126,6 +126,7 @@ func run(args []string) int {
 		Address:            *address,
 		UseTLS:             *useTLS,
 		InsecureSkipVerify: *insecureTLS,
+		Schema:             schemaProvider,
 	}
 	discoverCfg := baseDSCfg
 	discoverCfg.Username = *username
