@@ -3235,7 +3235,7 @@ func TestRunningModeConfiguredChildHighlight(t *testing.T) {
 	m.Update(tea.WindowSizeMsg{Width: 140, Height: 42})
 
 	// 1. In running mode at /interface ethernet-1/1, configured children (description, subinterface)
-	// get subtle mint highlight (256-color 114) while unconfigured children (admin-state) get calm gray (248).
+	// stay crisp white (256-color 255) while unconfigured children (admin-state) step back to faded gray-white (246).
 	m.FeedVTOutput([]byte("--{ running }--[ interface ethernet-1/1 ]--\r\nA:leaf1# "))
 	runCmd(m, m.EvaluateContextNow())
 	rowsRunning := m.buildOverviewRows(50)
@@ -3251,14 +3251,14 @@ func TestRunningModeConfiguredChildHighlight(t *testing.T) {
 	if descRow == "" || adminRow == "" {
 		t.Fatalf("expected description and admin-state rows in overview, got desc=%q admin=%q", descRow, adminRow)
 	}
-	if !strings.Contains(descRow, "38;5;114") {
-		t.Fatalf("expected configured child 'description' in running mode to use subtle mint color 114, got %q", descRow)
+	if !strings.Contains(descRow, "38;5;255") || strings.Contains(descRow, "38;5;246") {
+		t.Fatalf("expected configured child 'description' in running mode to use crisp white 255, got %q", descRow)
 	}
-	if !strings.Contains(adminRow, "38;5;248") {
-		t.Fatalf("expected unconfigured child 'admin-state' in running mode to use softer gray 248, got %q", adminRow)
+	if !strings.Contains(adminRow, "38;5;246") {
+		t.Fatalf("expected unconfigured child 'admin-state' in running mode to use faded gray-white 246, got %q", adminRow)
 	}
 
-	// 2. Switching to candidate mode must NOT apply configured/unconfigured color difference
+	// 2. Switching to candidate mode must NOT apply configured/unconfigured fading
 	// (avoids ever contradicting uncommitted edits).
 	dp.mu.Lock()
 	callsBeforeCandidate := len(dp.configuredCalls)
@@ -3274,8 +3274,8 @@ func TestRunningModeConfiguredChildHighlight(t *testing.T) {
 	rowsCand := m.buildOverviewRows(50)
 	for _, r := range rowsCand {
 		if r.hit.value == "description" || r.hit.value == "admin-state" {
-			if strings.Contains(r.text, "38;5;114") || strings.Contains(r.text, "38;5;248") {
-				t.Fatalf("candidate mode should not highlight configured/unconfigured children, row=%q", r.text)
+			if strings.Contains(r.text, "38;5;246") {
+				t.Fatalf("candidate mode should not fade unconfigured children, row=%q", r.text)
 			}
 		}
 	}
