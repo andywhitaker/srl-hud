@@ -806,13 +806,13 @@ func TestLeafRefInterfaceBindingAndInsert(t *testing.T) {
 		t.Fatalf("expected oper status dots ● and ✕ in view")
 	}
 
-	// Quick insert Alt+2 while CLI is STILL focused -> inserts second candidate ("ethernet-1/4.0 ").
+	// Quick insert Alt+2 while CLI is STILL focused -> completes single-key list entry and enters ("ethernet-1/4.0\r").
 	m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'2'}, Alt: true})
-	if sent.String() != "ethernet-1/4.0 " {
-		t.Fatalf("Alt+2 injected %q, want %q", sent.String(), "ethernet-1/4.0 ")
+	if sent.String() != "ethernet-1/4.0\r" {
+		t.Fatalf("Alt+2 injected %q, want %q", sent.String(), "ethernet-1/4.0\r")
 	}
 
-	// Clicking a subinterface row in the right HUD also injects `<subinterface> `!
+	// Clicking a subinterface row in the right HUD also enters `<subinterface>\r`!
 	sent.Reset()
 	lay := m.Layout()
 	clickedRow := -1
@@ -831,8 +831,8 @@ func TestLeafRefInterfaceBindingAndInsert(t *testing.T) {
 		Button: tea.MouseButtonLeft,
 		Action: tea.MouseActionPress,
 	})
-	if sent.String() != "ethernet-1/4.0 " {
-		t.Fatalf("HUD row click injected %q, want %q", sent.String(), "ethernet-1/4.0 ")
+	if sent.String() != "ethernet-1/4.0\r" {
+		t.Fatalf("HUD row click injected %q, want %q", sent.String(), "ethernet-1/4.0\r")
 	}
 
 	// Partial token filtering (`interface ethernet-1/4`).
@@ -1083,10 +1083,10 @@ func TestGhostPlaceholderAfterCursorIgnored(t *testing.T) {
 		t.Fatalf("expected all 4 subinterfaces visible (not filtered by <name>), got %d", len(subs))
 	}
 
-	// Alt+1 inserts the first free subinterface cleanly; Alt+9 (out-of-range) does NOT leak ESC+9.
+	// Alt+1 enters the first free subinterface cleanly; Alt+9 (out-of-range) does NOT leak ESC+9.
 	m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'1'}, Alt: true})
-	if sent.String() != "ethernet-1/3.200 " {
-		t.Fatalf("Alt+1 injected %q, want %q", sent.String(), "ethernet-1/3.200 ")
+	if sent.String() != "ethernet-1/3.200\r" {
+		t.Fatalf("Alt+1 injected %q, want %q", sent.String(), "ethernet-1/3.200\r")
 	}
 	sent.Reset()
 	m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'9'}, Alt: true})
@@ -3269,4 +3269,93 @@ func TestRunningModeConfiguredChildHighlight(t *testing.T) {
 		}
 	}
 }
+
+func TestAutoEnterNavigableLayersAndCommandVerbSafety(t *testing.T) {
+	dp := newMockDataProvider()
+	dp.leafRefs["/interface/subinterface/index"] = []model.LeafRefCandidate{
+		{Value: "0", Summary: "P2P link"},
+	}
+
+	m, err := NewModel(Config{
+		Schema:         newMockSchema(),
+		Data:           dp,
+		InitialHUDOpen: true,
+		ColorMode:      "none",
+	})
+	if err != nil {
+		t.Fatalf("NewModel: %v", err)
+	}
+	var sent string
+	m.SetInputWriter(func(b []byte) error {
+		sent += string(b)
+		return nil
+	})
+	m.Update(tea.WindowSizeMsg{Width: 140, Height: 42})
+
+	clickHUDValue := func(val string) {
+		t.Helper()
+		_ = m.View()
+		lay := m.Layout()
+		for y, hit := range m.hudHits {
+			if (hit.kind == hudHitInsertValue || hit.kind == hudHitInsertPolicy) && hit.value == val {
+				m.Update(tea.MouseMsg{X: lay.LeftW + 4, Y: y, Button: tea.MouseButtonLeft, Action: tea.MouseActionPress})
+				return
+			}
+		}
+		t.Fatalf("could not locate clickable HUD row for %q", val)
+	}
+
+	// 1. Clicking a container ("protocols") while navigating enters immediately ("\r").
+	m.FeedVTOutput([]byte("--{ running }--[ network-instance default ]--\r\nA:leaf1# "))
+	runCmd(m, m.EvaluateContextNow())
+	sent = ""
+	clickHUDValue("protocols")
+	if sent != "protocols\r" {
+		t.Fatalf("container click sent %q, want %q", sent, "protocols\r")
+	}
+
+	// 2. Clicking a keyed list keyword ("subinterface") inserts with space (needs key parameter).
+	m.FeedVTOutput([]byte("\x1b[2J\x1b[H--{ running }--[ interface ethernet-1/1 ]--\r\nA:leaf1# "))
+	runCmd(m, m.EvaluateContextNow())
+	sent = ""
+	clickHUDValue("subinterface")
+	if sent != "subinterface " {
+		t.Fatalf("keyed list click sent %q, want %q", sent, "subinterface ")
+	}
+
+	// 3. Clicking the single-key list value ("0") after "subinterface " enters immediately ("0\r").
+	m.FeedVTOutput([]byte("subinterface "))
+	runCmd(m, m.EvaluateContextNow())
+	sent = ""
+	clickHUDValue("0")
+	if sent != "0\r" {
+		t.Fatalf("single-key list value click sent %q, want %q", sent, "0\r")
+	}
+
+	// 4. Clicking a leaf keyword ("admin-state") and then its enum value ("enable") NEVER auto-enters!
+	m.FeedVTOutput([]byte("\x1b[2J\x1b[H--{ candidate shared default }--[ interface ethernet-1/1 ]--\r\nA:leaf1# "))
+	runCmd(m, m.EvaluateContextNow())
+	sent = ""
+	clickHUDValue("admin-state")
+	if sent != "admin-state " {
+		t.Fatalf("leaf keyword click sent %q, want %q", sent, "admin-state ")
+	}
+	m.FeedVTOutput([]byte("admin-state "))
+	runCmd(m, m.EvaluateContextNow())
+	sent = ""
+	clickHUDValue("enable")
+	if sent != "enable " {
+		t.Fatalf("leaf enum value click sent %q, want %q", sent, "enable ")
+	}
+
+	// 5. Safety guard: clicking a container ("protocols") after a command verb ("delete ") NEVER auto-enters!
+	m.FeedVTOutput([]byte("\x1b[2J\x1b[H--{ candidate shared default }--[ network-instance default ]--\r\nA:leaf1# delete "))
+	runCmd(m, m.EvaluateContextNow())
+	sent = ""
+	clickHUDValue("protocols")
+	if sent != "protocols " {
+		t.Fatalf("container click after 'delete ' sent %q, want %q (must never auto-execute verb!)", sent, "protocols ")
+	}
+}
+
 

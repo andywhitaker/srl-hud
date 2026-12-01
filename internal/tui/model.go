@@ -577,7 +577,14 @@ func (m *Model) handleKeyMsg(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			(m.resolved.ViewKind != HUDViewOverview || m.resolved.FilterToken != "") {
 			idx := int(r - '1')
 			if val, ok := m.candidateValueAt(idx); ok {
-				m.injectCandidateCompletion(val)
+				schemaPath := ""
+				if m.resolved.ViewKind == HUDViewOverview {
+					children := m.visibleOverviewChildren()
+					if idx < len(children) {
+						schemaPath = children[idx].Path
+					}
+				}
+				m.injectContextSelection(val, schemaPath)
 			}
 			// Always consume Alt+1..9 while a candidate/filtered-children view is active so ESC+<digit>
 			// (readline numeric prefix arg) is never leaked into sr_cli.
@@ -717,7 +724,7 @@ func (m *Model) activateSelectedHUDItem() (tea.Model, tea.Cmd) {
 	switch m.resolved.ViewKind {
 	case HUDViewInterfaceLeafRef, HUDViewPolicyLeafRef, HUDViewGenericLeafRef, HUDViewEnumOrConstraint:
 		if val, ok := m.candidateValueAt(m.selectedIdx); ok {
-			m.injectCandidateCompletion(val)
+			m.injectContextSelection(val, "")
 			m.focus = FocusCLI
 		}
 		return m, nil
@@ -726,7 +733,7 @@ func (m *Model) activateSelectedHUDItem() (tea.Model, tea.Cmd) {
 		children := m.visibleOverviewChildren()
 		if len(children) > 0 {
 			idx := clampIndex(m.selectedIdx, len(children))
-			m.injectCandidateCompletion(children[idx].Name)
+			m.injectContextSelection(children[idx].Name, children[idx].Path)
 			m.focus = FocusCLI
 		}
 		return m, nil
@@ -1055,13 +1062,17 @@ func (m *Model) handleMouseMsg(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 			switch hit.kind {
 			case hudHitInsertValue:
 				m.selectedIdx = hit.index
-				m.injectCandidateCompletion(hit.value)
+				if m.activeTab == HUDTabXRay {
+					m.injectCandidateCompletion(hit.value)
+				} else {
+					m.injectContextSelection(hit.value, hit.schemaPath)
+				}
 				m.focus = FocusCLI
 				return m, nil
 
 			case hudHitInsertPolicy:
 				m.selectedIdx = hit.index
-				m.injectCandidateCompletion(hit.value)
+				m.injectContextSelection(hit.value, hit.schemaPath)
 				m.focus = FocusCLI
 				return m, m.fetchPrefixSetsForSelectedPolicy()
 
@@ -1718,15 +1729,21 @@ func (m *Model) injectIntoPTY(s string) {
 	_ = m.writeInput([]byte(s))
 }
 
-// injectCandidateCompletion completes a HUD-selected candidate (via click, Alt+1..9, or Enter)
-// cleanly against whatever partial token is currently at the CLI cursor:
-//   - If a trailing space is present (or line is empty): inserts "val ".
-//   - If the user already typed a case-sensitive prefix of val (e.g. "/ interface ether" -> "ethernet-1/3"):
-//     inserts only the remaining suffix ("net-1/3 ").
-//   - If the user typed a case-insensitive or substring filter (e.g. "import-policy sp" -> "IMPORT-SPINE"
-//     or "/ interface 1/3" -> "ethernet-1/3"): erases the partial token with DEL (\x7f) and inserts "val ".
-//   - If the cursor sits immediately after a schema keyword without a trailing space: prepends a space.
+// injectCandidateCompletion inserts a completed token with a trailing space (never pressing Enter).
 func (m *Model) injectCandidateCompletion(val string) {
+	m.injectCompletion(val, "", false)
+}
+
+// injectContextSelection completes a 1:Context selection (via click, Enter, or Alt+1..9).
+// When the user is navigating layers (no leading command verb like set/delete/info/show) and
+// the selected item completes a navigable YANG layer (a container, keyless list, or the key
+// of a single-key list), it terminates with '\r' to step directly into that layer; otherwise
+// it terminates with ' ' so the user can continue constructing the command line.
+func (m *Model) injectContextSelection(val, selectedSchemaPath string) {
+	m.injectCompletion(val, selectedSchemaPath, true)
+}
+
+func (m *Model) injectCompletion(val, selectedSchemaPath string, allowAutoEnter bool) {
 	if val == "" {
 		return
 	}
@@ -1741,6 +1758,11 @@ func (m *Model) injectCandidateCompletion(val string) {
 		}
 	}
 
+	trailer := " "
+	if allowAutoEnter && m.shouldAutoEnterSelection(ctx, res, val, selectedSchemaPath) {
+		trailer = "\r"
+	}
+
 	if !ctx.TrailingSpace && ctx.CurrentToken != "" {
 		partial := res.FilterToken
 		if partial == "" && m.activeTab == HUDTabXRay &&
@@ -1749,18 +1771,62 @@ func (m *Model) injectCandidateCompletion(val string) {
 		}
 		if partial != "" {
 			if strings.HasPrefix(val, partial) {
-				m.injectIntoPTY(val[len(partial):] + " ")
+				m.injectIntoPTY(val[len(partial):] + trailer)
 				return
 			}
 			delCount := utf8.RuneCountInString(partial)
-			m.injectIntoPTY(strings.Repeat("\x7f", delCount) + val + " ")
+			m.injectIntoPTY(strings.Repeat("\x7f", delCount) + val + trailer)
 			return
 		}
-		m.injectIntoPTY(" " + val + " ")
+		m.injectIntoPTY(" " + val + trailer)
 		return
 	}
 
-	m.injectIntoPTY(val + " ")
+	m.injectIntoPTY(val + trailer)
+}
+
+// shouldAutoEnterSelection reports whether selecting val in 1:Context completes an
+// immediately navigable SR Linux CLI context layer (container or single-key list entry)
+// with no active command verb (set/delete/info/show/etc.) on the command line.
+func (m *Model) shouldAutoEnterSelection(ctx model.CLIContext, res resolvedContext, val, selectedSchemaPath string) bool {
+	if ctx.Mode != model.CLIModeCLI || strings.TrimSpace(ctx.Command) != "" {
+		return false
+	}
+
+	// 1. Selecting a child keyword in Overview: auto-enter containers (and keyless lists);
+	//    keyed lists and leaves still require a key or value parameter.
+	if res.ViewKind == HUDViewOverview {
+		childPath := selectedSchemaPath
+		if childPath == "" {
+			base := model.NormalizePath(res.SchemaPath)
+			if base == "/" {
+				childPath = "/" + val
+			} else {
+				childPath = base + "/" + val
+			}
+		}
+		if m.cfg.Schema != nil {
+			if child, ok := m.cfg.Schema.Lookup(childPath); ok && child != nil {
+				if child.IsContainer() {
+					return true
+				}
+				if child.IsList() && len(child.Keys) == 0 {
+					return true
+				}
+				return false
+			}
+		}
+		return false
+	}
+
+	// 2. Selecting a candidate in Input Assist (list key / leafref / enum):
+	//    auto-enter ONLY when completing the primary key of a single-key YANG list
+	//    (e.g. "interface ethernet-1/1", "subinterface 0", "network-instance default",
+	//    "group SPINES", "afi-safi ipv4-unicast"). Multi-key lists and leaves stay insert-only.
+	if res.Node != nil && res.Node.IsList() && len(res.Node.Keys) == 1 {
+		return true
+	}
+	return false
 }
 
 func (m *Model) dataConnected() bool {

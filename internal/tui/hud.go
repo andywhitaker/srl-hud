@@ -1566,7 +1566,7 @@ func (m *Model) buildHelpRows(w int) []hudRenderedRow {
 	addRow("Esc", "Return keyboard focus to CLI")
 	addRow("1 / 2", "Switch Context / X-Ray tab")
 	addRow("↑/↓ or j/k", "Move selection / scroll")
-	addRow("Enter", "Complete selected item into CLI")
+	addRow("Enter", "Enter layer / complete into CLI")
 	addRow("x", "Inspect selected item in X-Ray")
 	addRow("i", "Type X-Ray node into CLI")
 	addRow("l", "Expand / collapse Live dock")
@@ -1578,7 +1578,7 @@ func (m *Model) buildHelpRows(w int) []hudRenderedRow {
 
 	add("")
 	add(m.styles.sectionTitle.Render("MOUSE"))
-	addRow("Click HUD", "Complete item (ⓘ / R-Click X-Ray)")
+	addRow("Click HUD", "Enter layer / insert (ⓘ / R-Click X-Ray)")
 	addRow("Click CLI", "X-Ray any output/config line")
 	addRow("Drag ┃", "Resize HUD pane width")
 	addRow("Wheel", "Scroll active pane or HUD")
