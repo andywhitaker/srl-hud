@@ -12,6 +12,7 @@ import (
 
 	"srl-hud/internal/datastore"
 	"srl-hud/internal/model"
+	"srl-hud/internal/parser"
 	"srl-hud/internal/schema"
 	"srl-hud/internal/tui"
 )
@@ -171,6 +172,9 @@ func run(args []string) int {
 	if defaultUser == "" {
 		defaultUser = strings.TrimSpace(os.Getenv("GNMI_USER"))
 	}
+
+	// Load custom SR Linux [prompt] template from /etc/opt/srlinux/srlinux.rc / ~/.srlinuxrc if configured.
+	_, _ = parser.LoadDefaultSRLinuxPromptTemplate()
 
 	childCmd := resolveChildCommand(*cmdOverride, fs.Args())
 

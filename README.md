@@ -105,6 +105,17 @@ srl-hud [flags] [-- command [args...]]
 - `--cmd <command>` — Override wrapped command (default `/usr/local/bin/sr_cli`)
 - `--version` — Print version and exit
 
+## Custom SR Linux Prompts
+
+`srl-hud` automatically loads custom `[prompt]` templates from `/etc/opt/srlinux/srlinux.rc` and `~/.srlinuxrc` at startup (falling back to the standard SR Linux prompt format when unmodified).
+
+Because the right-hand HUD tracks your active CLI position from the prompt, any custom prompt must include:
+- A **context path** variable: `{pwc}` (or `{xpath_pwc}`)
+- A **datastore mode** variable: `{mode_and_session}`, `{mode_and_session_type}`, or `{mode}`
+- Optionally `{modified_flags}` (or `{modified}`) if you want the uncommitted `*` candidate indicator and automatic post-commit refresh
+
+Custom prompts that omit the context path or datastore mode are ignored and fall back to root `/` context tracking.
+
 ## Building & Installing on SR Linux
 
 Build the static `linux/amd64` binary and Debian package (`dist/srl-hud_0.1.0_amd64.deb`):

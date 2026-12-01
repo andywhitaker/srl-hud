@@ -232,6 +232,13 @@ func ParsePromptAndLineWithWidth(lines []string, cursorRow int, paneWidth int) m
 		return ctx
 	}
 
+	// 1b. Check custom SR Linux prompt template loaded from srlinux.rc / ~/.srlinuxrc (if configured).
+	if tmpl := CustomPromptTemplate(); tmpl != nil {
+		if customCtx, ok := tmpl.MatchScreen(lines, targetRow, paneWidth); ok {
+			return customCtx
+		}
+	}
+
 	// 2. Detect SR Linux command prompt line: "A:leaf1# <cmd>" or "A:root@leaf1# <cmd>"
 	if slot, user, host, rawCmd, ok := parseSRLCmdPrompt(line); ok {
 		ctx.Mode = model.CLIModeCLI
