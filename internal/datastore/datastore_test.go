@@ -37,9 +37,34 @@ type mockGNMIServer struct {
 	expectedUser string
 	expectedPass string
 
-	getCalls atomic.Int32
-	mu       sync.Mutex
-	handler  func(ctx context.Context, req *gnmi.GetRequest) (*gnmi.GetResponse, error)
+	getCalls   atomic.Int32
+	mu         sync.Mutex
+	handler    func(ctx context.Context, req *gnmi.GetRequest) (*gnmi.GetResponse, error)
+	capHandler func(ctx context.Context, req *gnmi.CapabilityRequest) (*gnmi.CapabilityResponse, error)
+}
+
+func (s *mockGNMIServer) Capabilities(ctx context.Context, req *gnmi.CapabilityRequest) (*gnmi.CapabilityResponse, error) {
+	if s.expectedUser != "" || s.expectedPass != "" {
+		md, ok := metadata.FromIncomingContext(ctx)
+		if !ok {
+			return nil, status.Error(codes.Unauthenticated, "Missing username")
+		}
+		users := md.Get("username")
+		passes := md.Get("password")
+		if len(users) == 0 || users[0] == "" {
+			return nil, status.Error(codes.Unauthenticated, "Missing username")
+		}
+		if users[0] != s.expectedUser || len(passes) == 0 || passes[0] != s.expectedPass {
+			return nil, status.Error(codes.Unauthenticated, "Invalid credentials")
+		}
+	}
+	s.mu.Lock()
+	h := s.capHandler
+	s.mu.Unlock()
+	if h != nil {
+		return h(ctx, req)
+	}
+	return &gnmi.CapabilityResponse{}, nil
 }
 
 func (s *mockGNMIServer) Get(ctx context.Context, req *gnmi.GetRequest) (*gnmi.GetResponse, error) {
