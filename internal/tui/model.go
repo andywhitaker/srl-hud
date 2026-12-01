@@ -1702,7 +1702,7 @@ func (m *Model) visibleOverviewChildrenWithHiddenCount() ([]*model.SchemaNode, i
 		if ch == nil {
 			continue
 		}
-		if childFilter != "" && !strings.Contains(strings.ToLower(ch.Name), childFilter) {
+		if childFilter != "" && !strings.HasPrefix(strings.ToLower(ch.Name), childFilter) {
 			continue
 		}
 		if filterRO && !ch.Config {
@@ -1712,13 +1712,6 @@ func (m *Model) visibleOverviewChildrenWithHiddenCount() ([]*model.SchemaNode, i
 		out = append(out, ch)
 	}
 	sort.Slice(out, func(i, j int) bool {
-		if childFilter != "" {
-			iPref := strings.HasPrefix(strings.ToLower(out[i].Name), childFilter)
-			jPref := strings.HasPrefix(strings.ToLower(out[j].Name), childFilter)
-			if iPref != jPref {
-				return iPref // Prefix matches always rank ahead of substring matches.
-			}
-		}
 		if stateMode && out[i].Config != out[j].Config {
 			// In state mode, surface RO operational state leaves first.
 			return !out[i].Config

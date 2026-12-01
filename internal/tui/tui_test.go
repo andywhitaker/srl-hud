@@ -2930,7 +2930,16 @@ func TestLiveChildKeywordFilteringWhileTyping(t *testing.T) {
 		t.Fatalf("expected 'bgp ' with trailing space to enter /network-instance/protocols/bgp, got path=%q filter=%q", m.resolved.SchemaPath, m.resolved.FilterToken)
 	}
 
-	// 4. At root '/', typing "net" filters top-level CHILDREN to [network-instance].
+	// 4. Strict prefix matching: under `network-instance default`, typing "p" matches ONLY "protocols"
+	//    (must NOT match "description" or "type" which only contain 'p' in the middle!).
+	m.FeedVTOutput([]byte("\x1b[2J\x1b[H--{ candidate shared default }--[ network-instance default ]--\r\nA:root@leaf1# p"))
+	runCmd(m, m.EvaluateContextNow())
+	pChildren := m.visibleOverviewChildren()
+	if len(pChildren) != 1 || pChildren[0].Name != "protocols" {
+		t.Fatalf("expected 'p' under network-instance to prefix-match ONLY [protocols], got %+v", pChildren)
+	}
+
+	// 5. At root '/', typing "net" filters top-level CHILDREN to [network-instance].
 	m.FeedVTOutput([]byte("\x1b[2J\x1b[H--{ running }--[ ]--\r\nA:root@leaf1# net"))
 	runCmd(m, m.EvaluateContextNow())
 	if m.resolved.SchemaPath != "/" || m.resolved.FilterToken != "net" {
