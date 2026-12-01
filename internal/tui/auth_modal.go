@@ -236,27 +236,7 @@ func (m *Model) handleAuthResultMsg(msg authResultMsg) (tea.Model, tea.Cmd) {
 	m.focus = FocusCLI
 
 	// Reset all datastore caches so fresh live queries and Subscribe streams fire immediately.
-	m.interfaces = nil
-	m.ifacesFetchedAt = time.Time{}
-	m.ifacesLoading = false
-	m.ifacesErr = nil
-	m.policies = nil
-	m.policiesFetchedAt = time.Time{}
-	m.policiesLoading = false
-	m.policiesErr = nil
-	m.prefixSets = make(map[string]*model.PrefixSetInfo)
-	m.prefixSetsLoading = make(map[string]bool)
-	m.genericTarget = ""
-	m.genericCacheKey = ""
-	m.genericItems = nil
-	m.genericFetchedAt = time.Time{}
-	m.genericLoading = false
-	m.genericErr = nil
-	m.configuredChildrenPath = ""
-	m.configuredChildren = nil
-	m.configuredChildrenLoaded = false
-	m.configuredChildrenLoading = false
-	m.configuredChildrenFetchedAt = time.Time{}
+	m.contextCache.reset()
 
 	var cmds []tea.Cmd
 	if cmd := fetchDeviceCapabilitiesCmd(m.cfg.Data, m.cfg.Schema); cmd != nil {

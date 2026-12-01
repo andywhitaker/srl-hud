@@ -187,13 +187,7 @@ func (m *Model) cancelWatchStreamOnly() {
 // stopWatch immediately cancels any active gNMI Subscribe stream and clears cached live state.
 func (m *Model) stopWatch() {
 	m.cancelWatchStreamOnly()
-	m.liveInterface = nil
-	m.liveBGP = nil
-	m.liveNI = nil
-	m.liveOSPF = nil
-	m.liveISIS = nil
-	m.liveVXLAN = nil
-	m.liveWatchUpdating = false
+	m.watchState.clearSnapshots()
 }
 
 // hasLiveCard reports whether any realtime telemetry card currently has data to render.

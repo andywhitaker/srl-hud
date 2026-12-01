@@ -1,7 +1,6 @@
 package tui
 
 import (
-	"context"
 	"fmt"
 	"sort"
 	"strings"
@@ -62,50 +61,15 @@ type Model struct {
 	writeInput       func([]byte) error
 	resizePTY        func(cols, rows int) error
 
-	// Live Context Engine state.
+	// Live Context Engine state & grouped datastore caches.
 	cliCtx      model.CLIContext
 	resolved    resolvedContext
 	debounceSeq uint64
 	fetchSeq    uint64
+	contextCache
 
-	// Cached live datastore data.
-	interfaces        []model.InterfaceInfo
-	ifacesFetchedAt   time.Time
-	ifacesLoading     bool
-	ifacesErr         error
-	policies          []model.RoutingPolicyInfo
-	policiesFetchedAt time.Time
-	policiesLoading   bool
-	policiesErr       error
-	prefixSets        map[string]*model.PrefixSetInfo
-	prefixSetsLoading map[string]bool
-	genericTarget     string
-	genericCacheKey   string
-	genericItems      []model.LeafRefCandidate
-	genericFetchedAt  time.Time
-	genericLoading    bool
-	genericErr        error
-
-	// Cached committed-config child presence for running-mode subtle highlight.
-	configuredChildrenPath      string
-	configuredChildren          map[string]bool
-	configuredChildrenLoaded    bool
-	configuredChildrenLoading   bool
-	configuredChildrenFetchedAt time.Time
-
-	// Realtime gNMI Subscribe watch state.
-	activeWatchTarget model.WatchTarget
-	watchSeq          uint64
-	watchCancel       context.CancelFunc
-	liveInterface     *model.LiveInterfaceState
-	liveBGP           *model.LiveBGPState
-	liveNI            *model.LiveNetworkInstanceState
-	liveOSPF          *model.LiveOSPFState
-	liveISIS          *model.LiveISISState
-	liveVXLAN         *model.LiveVXLANState
-	liveWatchErr      error
-	liveWatchSynced   bool
-	liveWatchUpdating bool
+	// Realtime gNMI Subscribe watch & Live Dock state.
+	watchState
 
 	// Interactive F6 gNMI authentication modal state.
 	authModal authModalState
@@ -117,12 +81,6 @@ type Model struct {
 	// in Context Overview while in running or candidate mode (default false = Config only).
 	showAllSchemaNodes bool
 
-	// liveDockOpen controls whether the fixed-height bottom Live Telemetry dock is expanded
-	// (true) or collapsed to a 1-line live summary strip (false). Toggle with F3 / 'l' / click.
-	liveDockOpen   bool
-	liveDockScroll int
-	liveDockStartY int
-
 	// helpOpen toggles the in-HUD F1 quick-reference shortcut overlay.
 	helpOpen   bool
 	helpScroll int
@@ -130,7 +88,6 @@ type Model struct {
 	// HUD navigation & scroll state.
 	selectedIdx       int
 	contextScroll     int
-	xrayScroll        int
 	hudHits           []hudHit
 	hudTab1EndX       int
 	hudTab2EndX       int
@@ -141,22 +98,8 @@ type Model struct {
 	footerAuthEndX    int
 	footerHintsStartX int
 
-	// YANG X-Ray state.
-	xrayTarget        *model.ClickedTarget
-	xrayNode          *model.SchemaNode
-	xrayDatastore     string
-	xrayStateValue    string
-	xrayStateLoading  bool
-	xrayStateErr      error
-	xrayPolicy        *model.RoutingPolicyInfo
-	xrayPolicyLoading bool
-	xrayPrefixSet     *model.PrefixSetInfo
-	xrayObjectPath    string
-	xrayObjectPreview []string
-	xrayObjectLoading bool
-	xrayObjectErr     error
-	xrayFetchSeq      uint64
-	xrayHistory       []xraySnapshot
+	// YANG X-Ray inspection state & history.
+	xrayState
 
 	// Child exit tracking.
 	exited   bool
@@ -182,17 +125,16 @@ func NewModel(cfg Config) (*Model, error) {
 		termProfile:       termProf,
 		colorProfile:      colProf,
 		styles:            newThemeStyles(termProf),
-		width:             initW,
-		height:            initH,
-		hudOpen:           cfg.InitialHUDOpen,
-		liveDockOpen:      !cfg.InitialLiveCollapsed,
-		focus:             FocusCLI,
-		activeTab:         HUDTabContext,
-		mouseEnabled:      true,
-		layout:            lay,
-		emu:               emu,
-		prefixSets:        make(map[string]*model.PrefixSetInfo),
-		prefixSetsLoading: make(map[string]bool),
+		width:        initW,
+		height:       initH,
+		hudOpen:      cfg.InitialHUDOpen,
+		watchState:   watchState{liveDockOpen: !cfg.InitialLiveCollapsed},
+		focus:        FocusCLI,
+		activeTab:    HUDTabContext,
+		mouseEnabled: true,
+		layout:       lay,
+		emu:          emu,
+		contextCache: newContextCache(),
 	}
 
 	return m, nil
@@ -886,16 +828,7 @@ func (m *Model) inspectPolicyInXRay(policyName string) tea.Cmd {
 		ReferencedValue:   policyName,
 		Source:            model.ClickSourceUnknown,
 	}
-	m.xrayStateValue = ""
-	m.xrayStateErr = nil
-	m.xrayStateLoading = false
-	m.xrayPolicy = nil
-	m.xrayPolicyLoading = false
-	m.xrayPrefixSet = nil
-	m.xrayObjectPath = ""
-	m.xrayObjectPreview = nil
-	m.xrayObjectLoading = false
-	m.xrayObjectErr = nil
+	m.xrayState.clearLoadedData()
 	if m.dataConnected() {
 		m.xrayFetchSeq++
 		seq := m.xrayFetchSeq
@@ -927,16 +860,9 @@ func (m *Model) inspectCandidateInXRay(cand model.LeafRefCandidate) tea.Cmd {
 		ReferencedValue:   cand.Value,
 		Source:            model.ClickSourceUnknown,
 	}
-	m.xrayStateValue = ""
-	m.xrayStateErr = nil
-	m.xrayStateLoading = false
-	m.xrayPolicy = nil
-	m.xrayPolicyLoading = false
-	m.xrayPrefixSet = nil
+	m.xrayState.clearLoadedData()
 	m.xrayObjectPath = concrete
 	m.xrayObjectPreview = append([]string(nil), cand.PreviewLines...)
-	m.xrayObjectLoading = false
-	m.xrayObjectErr = nil
 	if m.dataConnected() && concrete != "" && concrete != "/" && len(m.xrayObjectPreview) == 0 {
 		m.xrayFetchSeq++
 		seq := m.xrayFetchSeq
@@ -960,16 +886,7 @@ func (m *Model) inspectSubinterfaceInXRay(sub model.SubinterfaceInfo) tea.Cmd {
 		ReferencedValue:   sub.Name,
 		Source:            model.ClickSourceUnknown,
 	}
-	m.xrayStateValue = ""
-	m.xrayStateErr = nil
-	m.xrayStateLoading = false
-	m.xrayPolicy = nil
-	m.xrayPolicyLoading = false
-	m.xrayPrefixSet = nil
-	m.xrayObjectPath = ""
-	m.xrayObjectPreview = nil
-	m.xrayObjectLoading = false
-	m.xrayObjectErr = nil
+	m.xrayState.clearLoadedData()
 	if m.dataConnected() {
 		m.xrayFetchSeq++
 		seq := m.xrayFetchSeq
@@ -1257,15 +1174,7 @@ func (m *Model) handleLeftPaneClick(col, row int, allowPromptRow bool) tea.Cmd {
 	m.xrayTarget = &tCopy
 	m.xrayNode = m.lookupSchemaWithFallback(target.SchemaPath)
 	m.xrayDatastore = m.cliCtx.Datastore
-	m.xrayStateValue = ""
-	m.xrayStateErr = nil
-	m.xrayPolicy = nil
-	m.xrayPolicyLoading = false
-	m.xrayPrefixSet = nil
-	m.xrayObjectPath = ""
-	m.xrayObjectPreview = nil
-	m.xrayObjectLoading = false
-	m.xrayObjectErr = nil
+	m.xrayState.clearLoadedData()
 	m.xrayFetchSeq++
 	seq := m.xrayFetchSeq
 
@@ -1359,16 +1268,7 @@ func (m *Model) inspectSchemaPath(schemaPath string) tea.Cmd {
 		Source:            model.ClickSourceUnknown,
 	}
 	m.xrayNode = m.lookupSchemaWithFallback(norm)
-	m.xrayStateValue = ""
-	m.xrayStateErr = nil
-	m.xrayStateLoading = false
-	m.xrayPolicy = nil
-	m.xrayPolicyLoading = false
-	m.xrayPrefixSet = nil
-	m.xrayObjectPath = ""
-	m.xrayObjectPreview = nil
-	m.xrayObjectLoading = false
-	m.xrayObjectErr = nil
+	m.xrayState.clearLoadedData()
 	return nil
 }
 
@@ -1496,16 +1396,7 @@ func (m *Model) inspectChildSchemaPath(child *model.SchemaNode) tea.Cmd {
 		Source:            model.ClickSourceUnknown,
 	}
 	m.xrayNode = child
-	m.xrayStateValue = ""
-	m.xrayStateErr = nil
-	m.xrayStateLoading = false
-	m.xrayPolicy = nil
-	m.xrayPolicyLoading = false
-	m.xrayPrefixSet = nil
-	m.xrayObjectPath = ""
-	m.xrayObjectPreview = nil
-	m.xrayObjectLoading = false
-	m.xrayObjectErr = nil
+	m.xrayState.clearLoadedData()
 
 	if m.dataConnected() && concretePath != "" && concretePath != "/" {
 		m.xrayFetchSeq++
@@ -1627,14 +1518,7 @@ func (m *Model) EvaluateContextNow() tea.Cmd {
 }
 
 func (m *Model) invalidateDatastoreCaches() {
-	m.ifacesFetchedAt = time.Time{}
-	m.policiesFetchedAt = time.Time{}
-	m.genericFetchedAt = time.Time{}
-	m.configuredChildrenFetchedAt = time.Time{}
-	m.configuredChildrenLoaded = false
-	m.configuredChildrenLoading = false
-	m.prefixSets = make(map[string]*model.PrefixSetInfo)
-	m.prefixSetsLoading = make(map[string]bool)
+	m.contextCache.invalidate()
 	if invalidator, ok := m.cfg.Data.(interface{ InvalidateCache() }); ok {
 		invalidator.InvalidateCache()
 	}
