@@ -17,7 +17,7 @@ import (
 
 // cacheFormatVersion must be bumped whenever the serialized cache structure or
 // extraction semantics change so stale caches are transparently rebuilt.
-const cacheFormatVersion = "srl-hud-schema-v2"
+const cacheFormatVersion = "srl-hud-schema-v3"
 
 // fileEntry records metadata for one discovered YANG file used in fingerprinting.
 type fileEntry struct {

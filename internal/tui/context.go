@@ -94,14 +94,16 @@ type (
 
 // resolvedContext captures the schema and contextual HUD interpretation of a CLIContext.
 type resolvedContext struct {
-	SchemaPath    string
-	Node          *model.SchemaNode
-	LeafRefTarget string
-	ScopeKeys     map[string]string
-	ViewKind      HUDViewKind
-	FilterToken   string
-	GNMIPath      string
-	WatchTarget   model.WatchTarget
+	SchemaPath      string
+	Node            *model.SchemaNode
+	EnumNode        *model.SchemaNode // leaf (or list key leaf) providing enum/identityref/constraint options
+	LeafRefTarget   string
+	IsListKeyLookup bool // true when showing existing instances for a non-leafref YANG list key
+	ScopeKeys       map[string]string
+	ViewKind        HUDViewKind
+	FilterToken     string
+	GNMIPath        string
+	WatchTarget     model.WatchTarget
 }
 
 // resolveActiveContext maps a parsed CLIContext against SchemaIndex to determine
@@ -138,38 +140,62 @@ func resolveActiveContext(cliCtx model.CLIContext, schema model.SchemaIndex) res
 	}
 
 	// 2. List whose primary key leaf is a leafref (e.g. /network-instance/interface -> key leaf "name"
-	//    with LeafRefTarget "/interface/subinterface/name").
-	if leafRefTarget == "" && node != nil && node.IsList() && len(node.Keys) > 0 && schema != nil {
-		keyPath := node.Path + "/" + node.Keys[0]
-		if keyNode, ok := schema.Lookup(keyPath); ok && keyNode.LeafRefTarget != "" {
-			keyVal := ""
-			if norm.KeyValues != nil {
-				keyVal = norm.KeyValues[node.Name]
-			}
+	//    with LeafRefTarget "/interface/subinterface/name"), OR a list whose primary key has static
+	//    enum/identityref choices (e.g. afi-safi -> afi-safi-name), OR any normal YANG list expecting
+	//    its primary key (e.g. ospf instance, isis instance, bgp group, network-instance, policy).
+	var listKeyEnumNode *model.SchemaNode
+	if leafRefTarget == "" && node != nil && node.IsList() && len(node.Keys) > 0 {
+		keyVal := ""
+		if norm.KeyValues != nil {
+			keyVal = norm.KeyValues[node.Name]
+		}
+		var keyNode *model.SchemaNode
+		if schema != nil {
+			keyNode, _ = schema.Lookup(node.Path + "/" + node.Keys[0])
+		}
+
+		if keyNode != nil && keyNode.LeafRefTarget != "" {
 			// Activate when no key has been completed yet, OR when user is actively typing the key token.
 			if keyVal == "" || (!cliCtx.TrailingSpace && cliCtx.CurrentToken == keyVal) {
 				leafRefTarget = model.NormalizePath(keyNode.LeafRefTarget)
 				leafRefRawPath = keyNode.LeafRefRawPath
 				expectingListKey = true
 			}
+		} else if len(cliCtx.Tokens) > 0 &&
+			((keyVal == "" && cliCtx.TrailingSpace) || (keyVal != "" && !cliCtx.TrailingSpace && cliCtx.CurrentToken == keyVal)) {
+			if keyNode != nil && len(keyNode.Enums) > 0 {
+				// List key is a fixed enum/identityref (e.g. bgp afi-safi -> ipv4-unicast, ipv6-unicast, evpn).
+				listKeyEnumNode = keyNode
+				expectingListKey = true
+			} else {
+				// General YANG list key (e.g. ospf/instance/name, bgp/group/group-name, network-instance/name):
+				// query already-created instances scoped to enclosing ancestor keys!
+				leafRefTarget = model.NormalizePath(node.Path + "/" + node.Keys[0])
+				expectingListKey = true
+				res.IsListKeyLookup = true
+			}
 		}
 	}
 
 	// 3. Heuristic fallback when schema is nil or omits a leafref annotation.
-	if leafRefTarget == "" {
+	if leafRefTarget == "" && listKeyEnumNode == nil {
 		leafRefTarget, expectingListKey = inferHeuristicLeafRef(res.SchemaPath, norm, cliCtx)
 	}
 
 	res.LeafRefTarget = leafRefTarget
 	res.ScopeKeys = computeLeafRefScopeKeys(res.SchemaPath, leafRefTarget, leafRefRawPath, norm.KeyValues)
-	res.ViewKind = classifyLeafRefView(leafRefTarget)
+	res.ViewKind = classifyLeafRefView(leafRefTarget, res.IsListKeyLookup)
 	res.WatchTarget = detectWatchTarget(res.SchemaPath, norm.KeyValues)
 
-	// Activate live enum/constraints card when typing a non-leafref leaf that has enums,
-	// range/pattern constraints, default value, or units.
-	if res.ViewKind == HUDViewOverview && node != nil && node.IsLeaf() &&
+	// Activate live enum/identityref/constraints card when typing a list key with enum/identityref
+	// choices OR a non-leafref leaf that has enums/identityrefs, range/pattern, default, or units.
+	if res.ViewKind == HUDViewOverview && listKeyEnumNode != nil {
+		res.EnumNode = listKeyEnumNode
+		res.ViewKind = HUDViewEnumOrConstraint
+	} else if res.ViewKind == HUDViewOverview && node != nil && node.IsLeaf() &&
 		(len(node.Enums) > 0 || node.Range != "" || node.Default != "" || node.Units != "" || len(node.Patterns) > 0) &&
 		(cliCtx.TrailingSpace || len(norm.Values) > 0 || (len(cliCtx.Tokens) > 0 && cliCtx.CurrentToken != node.Name)) {
+		res.EnumNode = node
 		res.ViewKind = HUDViewEnumOrConstraint
 	}
 
@@ -413,13 +439,15 @@ func primaryKeyLeafForSegment(seg string, node *model.SchemaNode) string {
 	return "name"
 }
 
-func classifyLeafRefView(targetPath string) HUDViewKind {
+func classifyLeafRefView(targetPath string, isListKeyLookup bool) HUDViewKind {
 	if targetPath == "" {
 		return HUDViewOverview
 	}
 	norm := model.NormalizePath(targetPath)
 	switch {
-	case isInterfaceLeafRef(norm):
+	case norm == "/interface/subinterface/name":
+		return HUDViewInterfaceLeafRef
+	case isInterfaceLeafRef(norm) && !isListKeyLookup:
 		return HUDViewInterfaceLeafRef
 	case isPolicyLeafRef(norm):
 		return HUDViewPolicyLeafRef

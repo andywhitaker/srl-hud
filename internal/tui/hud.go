@@ -543,7 +543,11 @@ func (m *Model) buildGenericLeafRefRows(w int) []hudRenderedRow {
 		rows = append(rows, hudRenderedRow{text: text, hit: hit})
 	}
 
-	add(m.styles.sectionTitle.Render("CANDIDATES (leafref)"), hudHit{})
+	headerTitle := "CANDIDATES (leafref)"
+	if m.resolved.IsListKeyLookup {
+		headerTitle = "EXISTING INSTANCES (list key)"
+	}
+	add(m.styles.sectionTitle.Render(headerTitle), hudHit{})
 	add(m.styles.muted.Render(truncatePlain("Target: "+m.resolved.LeafRefTarget, w)), hudHit{})
 	if scopeSummary := formatScopeKey(m.resolved.ScopeKeys); scopeSummary != "" {
 		add(m.styles.keyLabel.Render("Scope: ")+m.styles.badgeBound.Render(truncatePlain(scopeSummary, max(6, w-7))), hudHit{})
@@ -555,11 +559,11 @@ func (m *Model) buildGenericLeafRefRows(w int) []hudRenderedRow {
 
 	if !m.dataConnected() {
 		add(m.styles.badgeWarn.Render("YANG-only mode (no live gNMI)"), hudHit{})
-		add(m.styles.muted.Render("Connect gNMI to populate live leafref values."), hudHit{})
+		add(m.styles.muted.Render("Connect gNMI (F4) to populate existing instances."), hudHit{})
 		return rows
 	}
 	if m.genericLoading && len(m.genericItems) == 0 {
-		add(m.styles.muted.Render("Querying leafref targets..."), hudHit{})
+		add(m.styles.muted.Render("Querying existing targets..."), hudHit{})
 		return rows
 	}
 	if m.genericErr != nil && len(m.genericItems) == 0 {
@@ -569,7 +573,15 @@ func (m *Model) buildGenericLeafRefRows(w int) []hudRenderedRow {
 
 	items := m.visibleGenericCandidates()
 	if len(items) == 0 {
-		add(m.styles.muted.Render("No matching targets found."), hudHit{})
+		if m.resolved.IsListKeyLookup {
+			if m.resolved.FilterToken != "" {
+				add(m.styles.muted.Render(truncatePlain("No existing match — press Enter to create '"+m.resolved.FilterToken+"'.", w)), hudHit{})
+			} else {
+				add(m.styles.muted.Render("No existing instances yet — type a new name."), hudHit{})
+			}
+		} else {
+			add(m.styles.muted.Render("No matching targets found."), hudHit{})
+		}
 		return rows
 	}
 
@@ -908,14 +920,24 @@ func (m *Model) buildEnumConstraintRows(w int) []hudRenderedRow {
 		rows = append(rows, hudRenderedRow{text: text, hit: hit})
 	}
 
-	node := m.resolved.Node
+	node := m.resolved.EnumNode
+	if node == nil {
+		node = m.resolved.Node
+	}
 	if node == nil {
 		return m.buildOverviewRows(w)
 	}
 
 	title := "LEAF CONSTRAINTS"
 	if len(node.Enums) > 0 {
-		title = "VALID VALUES (enum)"
+		switch {
+		case strings.HasPrefix(node.DataType, "identityref"):
+			title = "VALID VALUES (identityref)"
+		case node.DataType == "boolean":
+			title = "VALID VALUES (boolean)"
+		default:
+			title = "VALID VALUES (enum)"
+		}
 	}
 	add(m.styles.sectionTitle.Render(title), hudHit{})
 	for _, wl := range wrapText(node.Path, w) {

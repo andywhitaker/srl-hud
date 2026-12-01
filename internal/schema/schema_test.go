@@ -878,3 +878,55 @@ func TestIndexSearch(t *testing.T) {
 		t.Fatalf("Search(grcfl) fuzzy match = %+v", res)
 	}
 }
+
+func TestIdentityRefAndBooleanValueExtraction(t *testing.T) {
+	dir := t.TempDir()
+	typesYANG := `module test-types {
+  yang-version 1.1;
+  namespace "urn:test:types";
+  prefix tt;
+  identity proto-version;
+  identity v2 { base proto-version; }
+  identity v3 { base proto-version; }
+}`
+	mainYANG := `module test-main {
+  yang-version 1.1;
+  namespace "urn:test:main";
+  prefix tm;
+  import test-types { prefix tt; }
+  container proto {
+    leaf version {
+      type identityref { base tt:proto-version; }
+    }
+    leaf passive {
+      type boolean;
+      default "false";
+    }
+  }
+}`
+	if err := os.WriteFile(filepath.Join(dir, "test-types.yang"), []byte(typesYANG), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "test-main.yang"), []byte(mainYANG), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	idx, err := LoadOrBuild(Options{ModelDirs: []string{dir}})
+	if err != nil {
+		t.Fatalf("LoadOrBuild: %v", err)
+	}
+	ver, ok := idx.Lookup("/proto/version")
+	if !ok {
+		t.Fatalf("missing /proto/version")
+	}
+	if len(ver.Enums) != 2 || ver.Enums[0] != "v2" || ver.Enums[1] != "v3" {
+		t.Fatalf("/proto/version Enums = %v, want [v2 v3]", ver.Enums)
+	}
+	pas, ok := idx.Lookup("/proto/passive")
+	if !ok {
+		t.Fatalf("missing /proto/passive")
+	}
+	if len(pas.Enums) != 2 || pas.Enums[0] != "true" || pas.Enums[1] != "false" {
+		t.Fatalf("/proto/passive Enums = %v, want [true false]", pas.Enums)
+	}
+}

@@ -84,6 +84,8 @@ var knownListNodes = map[string]string{
 	"tunnel-interface": "name",
 	"vxlan-interface":  "index",
 	"instance":         "name",
+	"area":             "area-id",
+	"statement":        "name",
 }
 
 var (

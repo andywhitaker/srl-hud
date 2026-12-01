@@ -2356,3 +2356,76 @@ func TestProtocolCardsOSPFISISVXLANAndROFilterToggle(t *testing.T) {
 		t.Fatalf("expected [Hide RO · a] badge when ShowAllSchemaNodes is true")
 	}
 }
+
+func TestUniversalListKeyInstancesAndIdentityRefChoices(t *testing.T) {
+	dp := newMockDataProvider()
+	dp.scopedLeafRefs["/network-instance/protocols/ospf/instance/name|network-instance=default"] = []model.LeafRefCandidate{
+		{
+			Value:        "main",
+			Summary:      "ospf-v2",
+			Tag:          "ni: default",
+			ConcretePath: "/network-instance[name=default]/protocols/ospf/instance[name=main]",
+			PreviewLines: []string{"admin-state enable", "router-id 10.255.0.1", "version ospf-v2"},
+		},
+	}
+
+	sc := newMockSchema()
+	sc.nodes["/network-instance/protocols/ospf"] = &model.SchemaNode{Path: "/network-instance/protocols/ospf", Name: "ospf", Kind: model.NodeKindContainer, Config: true}
+	sc.nodes["/network-instance/protocols/ospf/instance"] = &model.SchemaNode{Path: "/network-instance/protocols/ospf/instance", Name: "instance", Kind: model.NodeKindList, Keys: []string{"name"}, Config: true}
+	sc.nodes["/network-instance/protocols/ospf/instance/name"] = &model.SchemaNode{Path: "/network-instance/protocols/ospf/instance/name", Name: "name", Kind: model.NodeKindLeaf, DataType: "string", Config: true}
+	sc.nodes["/network-instance/protocols/ospf/instance/version"] = &model.SchemaNode{
+		Path: "/network-instance/protocols/ospf/instance/version", Name: "version", Kind: model.NodeKindLeaf,
+		DataType: "identityref (ospf-version)", Enums: []string{"ospf-v2", "ospf-v3"}, Mandatory: true, Config: true,
+		Description: "The version that this ospf instance supports.",
+	}
+	sc.nodes["/network-instance/protocols/bgp/afi-safi"] = &model.SchemaNode{Path: "/network-instance/protocols/bgp/afi-safi", Name: "afi-safi", Kind: model.NodeKindList, Keys: []string{"afi-safi-name"}, Config: true}
+	sc.nodes["/network-instance/protocols/bgp/afi-safi/afi-safi-name"] = &model.SchemaNode{
+		Path: "/network-instance/protocols/bgp/afi-safi/afi-safi-name", Name: "afi-safi-name", Kind: model.NodeKindLeaf,
+		DataType: "identityref (afi-safi-type)", Enums: []string{"evpn", "ipv4-unicast", "ipv6-unicast"}, Config: true,
+	}
+
+	m, err := NewModel(Config{Schema: sc, Data: dp, InitialHUDOpen: true, ColorMode: "256"})
+	if err != nil {
+		t.Fatalf("NewModel: %v", err)
+	}
+	m.Update(tea.WindowSizeMsg{Width: 140, Height: 40})
+
+	// 1. Typing a non-leafref list key (`instance `) queries existing instances scoped to network-instance=default!
+	m.FeedVTOutput([]byte("--{ running }--[ network-instance default protocols ospf ]--\r\nA:root@leaf1# instance "))
+	runCmd(m, m.EvaluateContextNow())
+	if m.ActiveView() != HUDViewGenericLeafRef || !m.resolved.IsListKeyLookup {
+		t.Fatalf("expected IsListKeyLookup HUDViewGenericLeafRef, got view=%v isListKey=%v", m.ActiveView(), m.resolved.IsListKeyLookup)
+	}
+	instView := parser.StripANSI(m.View())
+	for _, want := range []string{"EXISTING INSTANCES (list key)", "Scope: network-instance=default", "[1] main", "version ospf-v2"} {
+		if !strings.Contains(instView, want) {
+			t.Errorf("existing instances view missing %q:\n%s", want, instView)
+		}
+	}
+
+	// 2. Typing an identityref leaf (`version `) surfaces VALID VALUES (identityref) with ospf-v2 / ospf-v3!
+	m.FeedVTOutput([]byte("\x1b[2J\x1b[H--{ candidate shared default }--[ network-instance default protocols ospf instance main ]--\r\nA:root@leaf1# version "))
+	runCmd(m, m.EvaluateContextNow())
+	if m.ActiveView() != HUDViewEnumOrConstraint {
+		t.Fatalf("expected HUDViewEnumOrConstraint for identityref version, got %v", m.ActiveView())
+	}
+	verView := parser.StripANSI(m.View())
+	for _, want := range []string{"VALID VALUES (identityref)", "[1] ospf-v2", "[2] ospf-v3"} {
+		if !strings.Contains(verView, want) {
+			t.Errorf("identityref version view missing %q:\n%s", want, verView)
+		}
+	}
+
+	// 3. Typing an identityref-keyed list (`afi-safi `) surfaces VALID VALUES (identityref) for the key leaf!
+	m.FeedVTOutput([]byte("\x1b[2J\x1b[H--{ candidate shared default }--[ network-instance default protocols bgp ]--\r\nA:root@leaf1# afi-safi "))
+	runCmd(m, m.EvaluateContextNow())
+	if m.ActiveView() != HUDViewEnumOrConstraint {
+		t.Fatalf("expected HUDViewEnumOrConstraint for identityref-keyed list afi-safi, got %v", m.ActiveView())
+	}
+	afiView := parser.StripANSI(m.View())
+	for _, want := range []string{"VALID VALUES (identityref)", "[1] evpn", "[2] ipv4-unicast", "[3] ipv6-unicast"} {
+		if !strings.Contains(afiView, want) {
+			t.Errorf("afi-safi key identityref view missing %q:\n%s", want, afiView)
+		}
+	}
+}

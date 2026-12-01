@@ -1360,7 +1360,10 @@ func (m *Model) visibleGenericCandidates() []model.LeafRefCandidate {
 }
 
 func (m *Model) visibleEnumOptions() []string {
-	n := m.resolved.Node
+	n := m.resolved.EnumNode
+	if n == nil {
+		n = m.resolved.Node
+	}
 	if n == nil {
 		return nil
 	}

@@ -234,8 +234,14 @@ func buildIndex(files []fileEntry, existingDirs, searchDirs []string, start time
 	sort.Strings(rootChildren)
 
 	// Post-pass: resolve semantic SR Linux reference typedefs (e.g. network-instance-subintf-name
-	// and subinterface-all) now that the entire node map is populated.
+	// and subinterface-all) AND populate YANG identityref allowed values across all loaded modules.
+	idDerived := buildIdentityDerivationMap(ms)
 	for _, pl := range pendingLeaves {
+		if len(pl.node.Enums) == 0 && pl.yangType != nil {
+			if idVals := extractIdentityRefValues(pl.yangType, idDerived); len(idVals) > 0 {
+				pl.node.Enums = idVals
+			}
+		}
 		if pl.node.LeafRefTarget != "" {
 			continue
 		}
@@ -594,6 +600,14 @@ func extractEnums(t *yang.YangType) []string {
 				}
 			}
 		}
+		if cur.Kind == yang.Ybool {
+			for _, b := range []string{"true", "false"} {
+				if !seen[b] {
+					seen[b] = true
+					out = append(out, b)
+				}
+			}
+		}
 		if cur.Bit != nil {
 			vals := cur.Bit.Values()
 			sort.Slice(vals, func(i, j int) bool { return vals[i] < vals[j] })
@@ -610,6 +624,146 @@ func extractEnums(t *yang.YangType) []string {
 		}
 	}
 	walk(t, make(map[*yang.YangType]bool))
+	return out
+}
+
+// buildIdentityDerivationMap indexes all YANG identity base -> derived identity names across
+// every loaded module in ms, supporting cross-module and multi-level identity inheritance even
+// when goyang's Identity.Values is incomplete due to non-fatal warnings in unrelated modules.
+func buildIdentityDerivationMap(ms *yang.Modules) map[string][]string {
+	derived := make(map[string]map[string]bool)
+	if ms == nil {
+		return nil
+	}
+	seenMods := make(map[*yang.Module]bool)
+	addEdge := func(baseName, childName string) {
+		baseName = strings.TrimSpace(baseName)
+		childName = strings.TrimSpace(childName)
+		if idx := strings.LastIndexByte(baseName, ':'); idx >= 0 {
+			baseName = baseName[idx+1:]
+		}
+		if idx := strings.LastIndexByte(childName, ':'); idx >= 0 {
+			childName = childName[idx+1:]
+		}
+		if baseName == "" || childName == "" || baseName == childName {
+			return
+		}
+		if derived[baseName] == nil {
+			derived[baseName] = make(map[string]bool)
+		}
+		derived[baseName][childName] = true
+	}
+
+	var collectFromMod func(mod *yang.Module)
+	collectFromMod = func(mod *yang.Module) {
+		if mod == nil || seenMods[mod] {
+			return
+		}
+		seenMods[mod] = true
+		for _, id := range mod.Identities() {
+			if id == nil {
+				continue
+			}
+			for _, b := range id.Base {
+				if b != nil {
+					addEdge(b.Name, id.Name)
+				}
+			}
+			for _, v := range id.Values {
+				if v != nil {
+					addEdge(id.Name, v.Name)
+				}
+			}
+		}
+	}
+
+	for _, mod := range ms.Modules {
+		collectFromMod(mod)
+	}
+	for _, sub := range ms.SubModules {
+		collectFromMod(sub)
+	}
+
+	out := make(map[string][]string, len(derived))
+	for base, children := range derived {
+		list := make([]string, 0, len(children))
+		for c := range children {
+			list = append(list, c)
+		}
+		sort.Strings(list)
+		out[base] = list
+	}
+	return out
+}
+
+// extractIdentityRefValues resolves all valid derived identity names for a YANG identityref
+// (traversing typedef chains, union members, goyang Identity.Values, and the module-wide
+// identity derivation map).
+func extractIdentityRefValues(t *yang.YangType, derived map[string][]string) []string {
+	var out []string
+	seen := make(map[string]bool)
+
+	var collectDerived func(baseName string, visited map[string]bool)
+	collectDerived = func(baseName string, visited map[string]bool) {
+		if baseName == "" || visited[baseName] {
+			return
+		}
+		visited[baseName] = true
+		for _, child := range derived[baseName] {
+			if child == "" {
+				continue
+			}
+			// Prefer concrete leaf identities when an intermediate identity has children,
+			// while still collecting leaf values cleanly.
+			if len(derived[child]) > 0 {
+				collectDerived(child, visited)
+				continue
+			}
+			if !seen[child] {
+				seen[child] = true
+				out = append(out, child)
+			}
+		}
+	}
+
+	var walkIdentityObj func(id *yang.Identity, isRoot bool, visited map[*yang.Identity]bool)
+	walkIdentityObj = func(id *yang.Identity, isRoot bool, visited map[*yang.Identity]bool) {
+		if id == nil || visited[id] {
+			return
+		}
+		visited[id] = true
+		if len(id.Values) > 0 {
+			for _, child := range id.Values {
+				walkIdentityObj(child, false, visited)
+			}
+		} else if !isRoot && id.Name != "" && !seen[id.Name] {
+			seen[id.Name] = true
+			out = append(out, id.Name)
+		}
+		if id.Name != "" {
+			collectDerived(id.Name, make(map[string]bool))
+		}
+	}
+
+	var walkType func(cur *yang.YangType, visited map[*yang.YangType]bool)
+	walkType = func(cur *yang.YangType, visited map[*yang.YangType]bool) {
+		if cur == nil || visited[cur] {
+			return
+		}
+		visited[cur] = true
+		if cur.IdentityBase != nil {
+			walkIdentityObj(cur.IdentityBase, true, make(map[*yang.Identity]bool))
+		}
+		if cur.Root != nil && cur.Root != cur {
+			walkType(cur.Root, visited)
+		}
+		for _, member := range cur.Type {
+			walkType(member, visited)
+		}
+	}
+
+	walkType(t, make(map[*yang.YangType]bool))
+	sort.Strings(out)
 	return out
 }
 
