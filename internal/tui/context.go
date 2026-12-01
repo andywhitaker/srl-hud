@@ -145,6 +145,52 @@ func resolveActiveContext(cliCtx model.CLIContext, schema model.SchemaIndex) res
 	}
 	res.Node = node
 
+	// Universal live child-keyword filtering: when the user is mid-word typing a child
+	// keyword under a container/list (e.g. "sub" under "/interface ethernet-1/1", "net" at "/",
+	// or an ambiguous prefix like "bgp" when siblings "bgp-evpn"/"bgp-vpn" also exist),
+	// keep the HUD anchored on the parent node and filter CHILDREN by the typed token!
+	childFilter := ""
+	if schema != nil && !cliCtx.TrailingSpace &&
+		cliCtx.CurrentToken != "" && len(cliCtx.Tokens) > 0 && len(cliCtx.ActivePath) > 0 &&
+		cliCtx.ActivePath[len(cliCtx.ActivePath)-1] == cliCtx.CurrentToken {
+		parentSegs := cliCtx.ActivePath[:len(cliCtx.ActivePath)-1]
+		parentNorm := parser.NormalizeSegmentsToSchema(parentSegs, schema)
+		parentPath := parentNorm.SchemaPath
+		if parentPath == "" {
+			parentPath = "/"
+		}
+		var parentNode *model.SchemaNode
+		if parentPath != "/" {
+			parentNode, _ = schema.Lookup(parentPath)
+		}
+		if parentPath == "/" || parentNode != nil {
+			shouldFilterParent := false
+			if node == nil {
+				// Partial token does not match any YANG node yet -> filter parent's CHILDREN.
+				shouldFilterParent = true
+			} else if parentPath != res.SchemaPath {
+				// Exact match (e.g. "bgp"), check if parent has another child starting with the same prefix
+				// (e.g. "bgp-evpn", "bgp-vpn") so we don't jump away mid-word before Space/Enter.
+				tokLow := strings.ToLower(cliCtx.CurrentToken)
+				for _, sib := range schema.Children(parentPath) {
+					if sib != nil && len(sib.Name) > len(cliCtx.CurrentToken) &&
+						strings.HasPrefix(strings.ToLower(sib.Name), tokLow) {
+						shouldFilterParent = true
+						break
+					}
+				}
+			}
+			if shouldFilterParent {
+				norm = parentNorm
+				res.SchemaPath = parentPath
+				res.GNMIPath = buildGNMIPath(parentNorm.ConcreteSegments, schema)
+				node = parentNode
+				res.Node = parentNode
+				childFilter = cliCtx.CurrentToken
+			}
+		}
+	}
+
 	if schema != nil && res.PromptSchemaPath != "" {
 		if pn, ok := schema.Lookup(res.PromptSchemaPath); ok {
 			res.PromptNode = pn
@@ -221,8 +267,10 @@ func resolveActiveContext(cliCtx model.CLIContext, schema model.SchemaIndex) res
 		res.ViewKind = HUDViewEnumOrConstraint
 	}
 
-	// Determine live filter token (only when user is typing a value/key, NOT when typing the schema keyword itself).
-	if !cliCtx.TrailingSpace && cliCtx.CurrentToken != "" {
+	// Determine live filter token (only when user is typing a value/key or partial child keyword).
+	if childFilter != "" {
+		res.FilterToken = childFilter
+	} else if !cliCtx.TrailingSpace && cliCtx.CurrentToken != "" {
 		lastSeg := lastPathSegment(res.SchemaPath)
 		if len(norm.Values) > 0 && norm.Values[len(norm.Values)-1] == cliCtx.CurrentToken {
 			res.FilterToken = cliCtx.CurrentToken

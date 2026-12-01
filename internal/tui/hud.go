@@ -1030,7 +1030,13 @@ func (m *Model) buildOverviewRows(w int) []hudRenderedRow {
 			}
 		}
 	}
+	filterTok := strings.TrimSpace(m.resolved.FilterToken)
 	if len(children) == 0 && hiddenRO == 0 {
+		if filterTok != "" {
+			add(m.formatAssistHeader("CHILDREN (0)", filterTok, w), hudHit{})
+			add(m.styles.muted.Render(truncatePlain(fmt.Sprintf("No children matching %q.", filterTok), w)), hudHit{})
+			return rows
+		}
 		if m.resolved.Node != nil && m.resolved.Node.IsLeaf() {
 			add(m.styles.muted.Render("Leaf node • press F4 to search or click CLI to X-Ray."), hudHit{})
 		}
@@ -1048,10 +1054,15 @@ func (m *Model) buildOverviewRows(w int) []hudRenderedRow {
 			leftTitle = fmt.Sprintf("CHILDREN (%d)", len(children))
 			togglePlain = fmt.Sprintf("[+%d RO · a]", hiddenRO)
 		}
+		if filterTok != "" {
+			leftTitle = fmt.Sprintf("CHILDREN (%d · %s)", len(children), filterTok)
+		}
 		left := m.styles.sectionTitle.Render(truncatePlain(leftTitle, max(8, w-len(togglePlain)-1)))
 		right := m.styles.backBadge.Render(togglePlain)
 		gap := max(1, w-lipgloss.Width(left)-lipgloss.Width(right))
 		add(left+strings.Repeat(" ", gap)+right, hudHit{kind: hudHitToggleShowAll})
+	} else if filterTok != "" {
+		add(m.formatAssistHeader(fmt.Sprintf("CHILDREN (%d)", len(children)), filterTok, w), hudHit{})
 	} else {
 		childHdr := fmt.Sprintf("CHILDREN (%d) • Click to X-Ray", len(children))
 		if m.cliCtx.Datastore == model.DatastoreState {

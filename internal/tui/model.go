@@ -622,12 +622,13 @@ func (m *Model) handleKeyMsg(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.applyLayoutResize()
 			return m, nil
 		}
-		if r >= '1' && r <= '9' && m.hudOpen && m.activeTab == HUDTabContext && m.resolved.ViewKind != HUDViewOverview {
+		if r >= '1' && r <= '9' && m.hudOpen && m.activeTab == HUDTabContext &&
+			(m.resolved.ViewKind != HUDViewOverview || m.resolved.FilterToken != "") {
 			idx := int(r - '1')
 			if val, ok := m.candidateValueAt(idx); ok {
 				m.injectCandidateCompletion(val)
 			}
-			// Always consume Alt+1..9 while a leafref candidate view is active so ESC+<digit>
+			// Always consume Alt+1..9 while a candidate/filtered-children view is active so ESC+<digit>
 			// (readline numeric prefix arg) is never leaked into sr_cli.
 			return m, nil
 		}
@@ -1357,6 +1358,7 @@ func (m *Model) EvaluateContextNow() tea.Cmd {
 	prevTarget := m.resolved.LeafRefTarget
 	prevSchemaPath := m.resolved.SchemaPath
 	prevScopeKey := formatScopeKey(m.resolved.ScopeKeys)
+	prevFilter := m.resolved.FilterToken
 	prevDirty := m.cliCtx.Dirty
 
 	paneW := 0
@@ -1374,11 +1376,12 @@ func (m *Model) EvaluateContextNow() tea.Cmd {
 
 	m.resolved = resolveActiveContext(m.cliCtx, m.cfg.Schema)
 
-	// Reset selection index when switching to a different contextual view, container, or scope.
+	// Reset selection index when switching to a different contextual view, container, scope, or filter.
 	if m.resolved.ViewKind != prevView ||
 		m.resolved.LeafRefTarget != prevTarget ||
 		m.resolved.SchemaPath != prevSchemaPath ||
-		formatScopeKey(m.resolved.ScopeKeys) != prevScopeKey {
+		formatScopeKey(m.resolved.ScopeKeys) != prevScopeKey ||
+		m.resolved.FilterToken != prevFilter {
 		m.selectedIdx = 0
 		m.contextScroll = 0
 	}
@@ -1688,10 +1691,18 @@ func (m *Model) visibleOverviewChildrenWithHiddenCount() ([]*model.SchemaNode, i
 	filterRO := !stateMode && !m.showAllSchemaNodes &&
 		(m.cliCtx.Datastore == model.DatastoreRunning || m.cliCtx.Datastore == model.DatastoreCandidate)
 
+	childFilter := ""
+	if m.resolved.ViewKind == HUDViewOverview {
+		childFilter = strings.ToLower(strings.TrimSpace(m.resolved.FilterToken))
+	}
+
 	out := make([]*model.SchemaNode, 0, len(children))
 	hiddenRO := 0
 	for _, ch := range children {
 		if ch == nil {
+			continue
+		}
+		if childFilter != "" && !strings.Contains(strings.ToLower(ch.Name), childFilter) {
 			continue
 		}
 		if filterRO && !ch.Config {
@@ -1701,6 +1712,13 @@ func (m *Model) visibleOverviewChildrenWithHiddenCount() ([]*model.SchemaNode, i
 		out = append(out, ch)
 	}
 	sort.Slice(out, func(i, j int) bool {
+		if childFilter != "" {
+			iPref := strings.HasPrefix(strings.ToLower(out[i].Name), childFilter)
+			jPref := strings.HasPrefix(strings.ToLower(out[j].Name), childFilter)
+			if iPref != jPref {
+				return iPref // Prefix matches always rank ahead of substring matches.
+			}
+		}
 		if stateMode && out[i].Config != out[j].Config {
 			// In state mode, surface RO operational state leaves first.
 			return !out[i].Config
@@ -1746,6 +1764,13 @@ func (m *Model) candidateValueAt(idx int) (string, bool) {
 		opts := m.visibleEnumOptions()
 		if idx < len(opts) {
 			return opts[idx], true
+		}
+	case HUDViewOverview:
+		if m.resolved.FilterToken != "" {
+			children := m.visibleOverviewChildren()
+			if idx < len(children) {
+				return children[idx].Name, true
+			}
 		}
 	}
 	return "", false

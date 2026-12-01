@@ -2858,3 +2858,86 @@ func TestCandidateCompletionReplacesOrCompletesPartialToken(t *testing.T) {
 		t.Fatalf("enum substring completion for 'version v2' sent %q, want %q", sent, "\x7f\x7fospf-v2 ")
 	}
 }
+
+func TestLiveChildKeywordFilteringWhileTyping(t *testing.T) {
+	sc := newMockSchema()
+	sc.nodes["/network-instance/protocols/bgp-evpn"] = &model.SchemaNode{
+		Path: "/network-instance/protocols/bgp-evpn", Name: "bgp-evpn", Kind: model.NodeKindContainer, Config: true,
+	}
+	sc.nodes["/network-instance/protocols/bgp-vpn"] = &model.SchemaNode{
+		Path: "/network-instance/protocols/bgp-vpn", Name: "bgp-vpn", Kind: model.NodeKindContainer, Config: true,
+	}
+	sc.nodes["/network-instance/protocols"].Children = append(
+		sc.nodes["/network-instance/protocols"].Children,
+		"/network-instance/protocols/bgp-evpn",
+		"/network-instance/protocols/bgp-vpn",
+	)
+
+	var sent string
+	m, err := NewModel(Config{
+		Schema:         sc,
+		Data:           newMockDataProvider(),
+		InitialHUDOpen: true,
+		ColorMode:      "none",
+	})
+	if err != nil {
+		t.Fatalf("NewModel: %v", err)
+	}
+	m.writeInput = func(b []byte) error {
+		sent += string(b)
+		return nil
+	}
+	m.Update(tea.WindowSizeMsg{Width: 140, Height: 40})
+
+	// 1. Inside `interface ethernet-1/1`, typing partial child "sub" keeps CHILDREN visible
+	//    and filters cleanly to "subinterface" (instead of disappearing!).
+	m.FeedVTOutput([]byte("--{ candidate shared default }--[ interface ethernet-1/1 ]--\r\nA:root@leaf1# sub"))
+	runCmd(m, m.EvaluateContextNow())
+	if m.resolved.SchemaPath != "/interface" || m.resolved.FilterToken != "sub" {
+		t.Fatalf("expected parent /interface with FilterToken='sub', got path=%q filter=%q", m.resolved.SchemaPath, m.resolved.FilterToken)
+	}
+	children := m.visibleOverviewChildren()
+	if len(children) != 1 || children[0].Name != "subinterface" {
+		t.Fatalf("expected CHILDREN filtered to [subinterface], got %+v", children)
+	}
+	view := parser.StripANSI(m.View())
+	if !strings.Contains(view, "subinterface") || !strings.Contains(view, "Filter:sub") {
+		t.Fatalf("expected filtered CHILDREN view with subinterface and Filter:sub, got:\n%s", view)
+	}
+
+	// Alt+1 completes "sub" -> "interface " cleanly!
+	m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'1'}, Alt: true})
+	if sent != "interface " {
+		t.Fatalf("Alt+1 on filtered child 'sub' -> 'subinterface' sent %q, want %q", sent, "interface ")
+	}
+
+	// 2. Ambiguous prefix: under `network-instance default protocols`, typing "bgp" (no trailing space)
+	//    keeps parent protocols CHILDREN filtered to [bgp, bgp-evpn, bgp-vpn] until Space/Enter!
+	m.FeedVTOutput([]byte("\x1b[2J\x1b[H--{ candidate shared default }--[ network-instance default protocols ]--\r\nA:root@leaf1# bgp"))
+	runCmd(m, m.EvaluateContextNow())
+	if m.resolved.SchemaPath != "/network-instance/protocols" || m.resolved.FilterToken != "bgp" {
+		t.Fatalf("expected ambiguous prefix 'bgp' to filter parent protocols children, got path=%q filter=%q", m.resolved.SchemaPath, m.resolved.FilterToken)
+	}
+	bgpChildren := m.visibleOverviewChildren()
+	if len(bgpChildren) != 3 {
+		t.Fatalf("expected [bgp, bgp-evpn, bgp-vpn] matching 'bgp', got %+v", bgpChildren)
+	}
+
+	// 3. Pressing Space ("bgp ") enters /network-instance/protocols/bgp cleanly!
+	m.FeedVTOutput([]byte("\x1b[2J\x1b[H--{ candidate shared default }--[ network-instance default protocols ]--\r\nA:root@leaf1# bgp "))
+	runCmd(m, m.EvaluateContextNow())
+	if m.resolved.SchemaPath != "/network-instance/protocols/bgp" || m.resolved.FilterToken != "" {
+		t.Fatalf("expected 'bgp ' with trailing space to enter /network-instance/protocols/bgp, got path=%q filter=%q", m.resolved.SchemaPath, m.resolved.FilterToken)
+	}
+
+	// 4. At root '/', typing "net" filters top-level CHILDREN to [network-instance].
+	m.FeedVTOutput([]byte("\x1b[2J\x1b[H--{ running }--[ ]--\r\nA:root@leaf1# net"))
+	runCmd(m, m.EvaluateContextNow())
+	if m.resolved.SchemaPath != "/" || m.resolved.FilterToken != "net" {
+		t.Fatalf("expected root '/' with FilterToken='net', got path=%q filter=%q", m.resolved.SchemaPath, m.resolved.FilterToken)
+	}
+	rootChildren := m.visibleOverviewChildren()
+	if len(rootChildren) != 1 || rootChildren[0].Name != "network-instance" {
+		t.Fatalf("expected root CHILDREN filtered to [network-instance], got %+v", rootChildren)
+	}
+}
