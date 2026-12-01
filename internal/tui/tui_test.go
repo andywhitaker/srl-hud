@@ -2950,3 +2950,70 @@ func TestLiveChildKeywordFilteringWhileTyping(t *testing.T) {
 		t.Fatalf("expected root CHILDREN filtered to [network-instance], got %+v", rootChildren)
 	}
 }
+
+func TestReadOnlyModeRestrictsListKeysToExistingInstances(t *testing.T) {
+	sc := newMockSchema()
+	sc.nodes["/network-instance/protocols/bgp/afi-safi"] = &model.SchemaNode{
+		Path: "/network-instance/protocols/bgp/afi-safi", Name: "afi-safi", Kind: model.NodeKindList, Keys: []string{"afi-safi-name"}, Config: true,
+	}
+	sc.nodes["/network-instance/protocols/bgp/afi-safi/afi-safi-name"] = &model.SchemaNode{
+		Path: "/network-instance/protocols/bgp/afi-safi/afi-safi-name", Name: "afi-safi-name", Kind: model.NodeKindLeaf,
+		DataType: "identityref (afi-safi-type)", Enums: []string{"evpn", "ipv4-unicast", "ipv6-unicast"}, Config: true,
+	}
+
+	// 1. Leafref-keyed list (/network-instance/interface):
+	//    - running mode -> MUST query existing bound interfaces of THIS network-instance (not all router subinterfaces!).
+	resRunIf := resolveActiveContext(model.CLIContext{
+		Datastore:     model.DatastoreRunning,
+		PromptPath:    []string{"network-instance", "default"},
+		ActivePath:    []string{"network-instance", "default", "interface"},
+		Tokens:        []string{"interface"},
+		TrailingSpace: true,
+	}, sc)
+	if resRunIf.LeafRefTarget != "/network-instance/interface/name" || !resRunIf.IsListKeyLookup || resRunIf.ViewKind != HUDViewGenericLeafRef {
+		t.Fatalf("running mode /network-instance/interface should list existing bound interfaces, got %+v", resRunIf)
+	}
+	if resRunIf.ScopeKeys["network-instance"] != "default" {
+		t.Fatalf("expected ScopeKeys[network-instance]=default, got %+v", resRunIf.ScopeKeys)
+	}
+
+	//    - candidate mode -> MUST show all compatible subinterfaces via leafref (/interface/subinterface/name).
+	resCandIf := resolveActiveContext(model.CLIContext{
+		Datastore:     model.DatastoreCandidate,
+		PromptPath:    []string{"network-instance", "default"},
+		ActivePath:    []string{"network-instance", "default", "interface"},
+		Tokens:        []string{"interface"},
+		TrailingSpace: true,
+	}, sc)
+	if resCandIf.LeafRefTarget != "/interface/subinterface/name" || resCandIf.ViewKind != HUDViewInterfaceLeafRef {
+		t.Fatalf("candidate mode /network-instance/interface should show HUDViewInterfaceLeafRef, got %+v", resCandIf)
+	}
+
+	// 2. Identityref-keyed list (/network-instance/protocols/bgp/afi-safi):
+	//    - running mode -> MUST query ONLY configured afi-safi instances in this VRF.
+	resRunAfi := resolveActiveContext(model.CLIContext{
+		Datastore:     model.DatastoreRunning,
+		PromptPath:    []string{"network-instance", "default", "protocols", "bgp"},
+		ActivePath:    []string{"network-instance", "default", "protocols", "bgp", "afi-safi"},
+		Tokens:        []string{"afi-safi"},
+		TrailingSpace: true,
+	}, sc)
+	if resRunAfi.LeafRefTarget != "/network-instance/protocols/bgp/afi-safi/afi-safi-name" || !resRunAfi.IsListKeyLookup || resRunAfi.ViewKind != HUDViewGenericLeafRef {
+		t.Fatalf("running mode afi-safi should query existing configured afi-safi instances, got %+v", resRunAfi)
+	}
+	if resRunAfi.ScopeKeys["network-instance"] != "default" {
+		t.Fatalf("expected ScopeKeys[network-instance]=default for running afi-safi, got %+v", resRunAfi.ScopeKeys)
+	}
+
+	//    - candidate mode -> MUST show all valid identityref choices (evpn, ipv4-unicast, ipv6-unicast).
+	resCandAfi := resolveActiveContext(model.CLIContext{
+		Datastore:     model.DatastoreCandidate,
+		PromptPath:    []string{"network-instance", "default", "protocols", "bgp"},
+		ActivePath:    []string{"network-instance", "default", "protocols", "bgp", "afi-safi"},
+		Tokens:        []string{"afi-safi"},
+		TrailingSpace: true,
+	}, sc)
+	if resCandAfi.ViewKind != HUDViewEnumOrConstraint || resCandAfi.EnumNode == nil {
+		t.Fatalf("candidate mode afi-safi should show valid identityref choices, got %+v", resCandAfi)
+	}
+}

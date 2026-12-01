@@ -748,7 +748,7 @@ func (p *GNMIProvider) leafRefGeneric(ctx context.Context, normTargetPath string
 	var out []model.LeafRefCandidate
 
 	addItem := func(item map[string]any, parentContext string, ancestors map[string]string) {
-		val := jsonString(item, keyLeaf)
+		val := stripYANGIdentityPrefix(jsonString(item, keyLeaf))
 		if val == "" {
 			return
 		}
@@ -881,6 +881,34 @@ func (p *GNMIProvider) leafRefGeneric(ctx context.Context, normTargetPath string
 		return naturalLess(out[i].ConcretePath, out[j].ConcretePath)
 	})
 	return out, nil
+}
+
+// stripYANGIdentityPrefix strips a YANG module prefix from identityref scalar values
+// (e.g. "srl_nokia-common:ipv4-unicast" -> "ipv4-unicast") while preserving IPv6 addresses,
+// MAC addresses, and BGP communities (e.g. "2001:db8::1", "65000:100").
+func stripYANGIdentityPrefix(val string) string {
+	idx := strings.IndexByte(val, ':')
+	if idx <= 0 || idx == len(val)-1 {
+		return val
+	}
+	// Multiple colons -> IPv6 / MAC address, never a YANG identityref prefix.
+	if strings.IndexByte(val[idx+1:], ':') >= 0 {
+		return val
+	}
+	prefix := val[:idx]
+	// YANG module names always start with a letter (not a digit like "65000:100")
+	// and contain only letters, digits, '_', or '-'.
+	first := prefix[0]
+	if !((first >= 'a' && first <= 'z') || (first >= 'A' && first <= 'Z')) {
+		return val
+	}
+	for i := 1; i < len(prefix); i++ {
+		c := prefix[i]
+		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-') {
+			return val
+		}
+	}
+	return val[idx+1:]
 }
 
 // GetObjectPreview fetches a concrete SR Linux object via gNMI (trying CONFIG then ALL)

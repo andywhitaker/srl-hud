@@ -866,7 +866,11 @@ func (m *Model) buildGenericLeafRefRows(w int) []hudRenderedRow {
 	items := m.visibleGenericCandidates()
 	if len(items) == 0 {
 		if m.resolved.IsListKeyLookup {
-			if m.resolved.FilterToken != "" {
+			if m.cliCtx.Datastore == model.DatastoreRunning {
+				add(m.styles.muted.Render("No matching configured instances in running config."), hudHit{})
+			} else if m.cliCtx.Datastore == model.DatastoreState {
+				add(m.styles.muted.Render("No matching instances in state."), hudHit{})
+			} else if m.resolved.FilterToken != "" {
 				add(m.styles.muted.Render(truncatePlain("No existing match — press Enter to create '"+m.resolved.FilterToken+"'.", w)), hudHit{})
 			} else {
 				add(m.styles.muted.Render("No existing instances yet — type a new name."), hudHit{})

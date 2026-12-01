@@ -207,10 +207,16 @@ func resolveActiveContext(cliCtx model.CLIContext, schema model.SchemaIndex) res
 		leafRefRawPath = node.LeafRefRawPath
 	}
 
-	// 2. List whose primary key leaf is a leafref (e.g. /network-instance/interface -> key leaf "name"
-	//    with LeafRefTarget "/interface/subinterface/name"), OR a list whose primary key has static
-	//    enum/identityref choices (e.g. afi-safi -> afi-safi-name), OR any normal YANG list expecting
-	//    its primary key (e.g. ospf instance, isis instance, bgp group, network-instance, policy).
+	// 2. List primary key assist:
+	//    - In read-only modes (running / state), you CANNOT create or bind new entries — SR Linux
+	//      only lets you enter instances that ALREADY exist in this list! So for EVERY keyed list
+	//      (even if its key is a leafref like /network-instance/interface or an identityref like
+	//      /network-instance/protocols/bgp/afi-safi), query existing instances of THIS list scoped
+	//      to enclosing concrete ancestor keys.
+	//    - In candidate (editable) mode, follow keyNode.LeafRefTarget (all compatible targets you
+	//      can bind) or keyNode.Enums (all valid enum/identityref choices you can create), or fall
+	//      back to existing instances of this list for free-form string/integer keys.
+	isReadOnlyMode := cliCtx.Datastore == model.DatastoreRunning || cliCtx.Datastore == model.DatastoreState
 	var listKeyEnumNode *model.SchemaNode
 	if leafRefTarget == "" && node != nil && node.IsList() && len(node.Keys) > 0 {
 		keyVal := ""
@@ -222,15 +228,23 @@ func resolveActiveContext(cliCtx model.CLIContext, schema model.SchemaIndex) res
 			keyNode, _ = schema.Lookup(node.Path + "/" + node.Keys[0])
 		}
 
-		if keyNode != nil && keyNode.LeafRefTarget != "" {
-			// Activate when no key has been completed yet, OR when user is actively typing the key token.
+		expectingTypedKey := len(cliCtx.Tokens) > 0 &&
+			((keyVal == "" && cliCtx.TrailingSpace) || (keyVal != "" && !cliCtx.TrailingSpace && cliCtx.CurrentToken == keyVal))
+
+		if isReadOnlyMode {
+			if expectingTypedKey {
+				leafRefTarget = model.NormalizePath(node.Path + "/" + node.Keys[0])
+				expectingListKey = true
+				res.IsListKeyLookup = true
+			}
+		} else if keyNode != nil && keyNode.LeafRefTarget != "" {
+			// Candidate/editable mode: activate leafref picker when no key yet or actively typing the key.
 			if keyVal == "" || (!cliCtx.TrailingSpace && cliCtx.CurrentToken == keyVal) {
 				leafRefTarget = model.NormalizePath(keyNode.LeafRefTarget)
 				leafRefRawPath = keyNode.LeafRefRawPath
 				expectingListKey = true
 			}
-		} else if len(cliCtx.Tokens) > 0 &&
-			((keyVal == "" && cliCtx.TrailingSpace) || (keyVal != "" && !cliCtx.TrailingSpace && cliCtx.CurrentToken == keyVal)) {
+		} else if expectingTypedKey {
 			if keyNode != nil && len(keyNode.Enums) > 0 {
 				// List key is a fixed enum/identityref (e.g. bgp afi-safi -> ipv4-unicast, ipv6-unicast, evpn).
 				listKeyEnumNode = keyNode
@@ -247,7 +261,11 @@ func resolveActiveContext(cliCtx model.CLIContext, schema model.SchemaIndex) res
 
 	// 3. Heuristic fallback when schema is nil or omits a leafref annotation.
 	if leafRefTarget == "" && listKeyEnumNode == nil {
-		leafRefTarget, expectingListKey = inferHeuristicLeafRef(res.SchemaPath, norm, cliCtx)
+		var heuristicIsListKey bool
+		leafRefTarget, expectingListKey, heuristicIsListKey = inferHeuristicLeafRef(res.SchemaPath, norm, cliCtx, isReadOnlyMode)
+		if heuristicIsListKey {
+			res.IsListKeyLookup = true
+		}
 	}
 
 	res.LeafRefTarget = leafRefTarget
@@ -289,7 +307,7 @@ func resolveActiveContext(cliCtx model.CLIContext, schema model.SchemaIndex) res
 	return res
 }
 
-func inferHeuristicLeafRef(schemaPath string, norm parser.NormalizedPath, cliCtx model.CLIContext) (string, bool) {
+func inferHeuristicLeafRef(schemaPath string, norm parser.NormalizedPath, cliCtx model.CLIContext, isReadOnlyMode bool) (string, bool, bool) {
 	switch {
 	case schemaPath == "/network-instance/interface":
 		keyVal := ""
@@ -297,30 +315,36 @@ func inferHeuristicLeafRef(schemaPath string, norm parser.NormalizedPath, cliCtx
 			keyVal = norm.KeyValues["interface"]
 		}
 		if keyVal == "" || (!cliCtx.TrailingSpace && cliCtx.CurrentToken == keyVal) {
-			return "/interface/subinterface/name", true
+			if isReadOnlyMode {
+				return "/network-instance/interface/name", true, true
+			}
+			return "/interface/subinterface/name", true, false
 		}
 	case schemaPath == "/network-instance/interface/name":
-		return "/interface/subinterface/name", false
+		if isReadOnlyMode {
+			return "/network-instance/interface/name", false, true
+		}
+		return "/interface/subinterface/name", false, false
 	case strings.HasSuffix(schemaPath, "/import-policy"), strings.HasSuffix(schemaPath, "/export-policy"):
-		return "/routing-policy/policy/name", false
+		return "/routing-policy/policy/name", false, false
 	case strings.HasSuffix(schemaPath, "/prefix-set"):
-		return "/routing-policy/prefix-set/name", false
+		return "/routing-policy/prefix-set/name", false, false
 	case strings.HasSuffix(schemaPath, "/community-set"):
-		return "/routing-policy/community-set/name", false
+		return "/routing-policy/community-set/name", false, false
 	case strings.HasSuffix(schemaPath, "/as-path-set"):
-		return "/routing-policy/as-path-set/name", false
+		return "/routing-policy/as-path-set/name", false, false
 	case strings.HasSuffix(schemaPath, "/peer-group"):
-		return "/network-instance/protocols/bgp/group/group-name", false
+		return "/network-instance/protocols/bgp/group/group-name", false, false
 	case strings.HasSuffix(schemaPath, "/tls-profile"):
-		return "/system/tls/profile/name", false
+		return "/system/tls/profile/name", false, false
 	case strings.HasSuffix(schemaPath, "/ipv4-filter"):
-		return "/acl/ipv4-filter/name", false
+		return "/acl/ipv4-filter/name", false, false
 	case strings.HasSuffix(schemaPath, "/ipv6-filter"):
-		return "/acl/ipv6-filter/name", false
+		return "/acl/ipv6-filter/name", false, false
 	case strings.HasSuffix(schemaPath, "/acl-filter"):
-		return "/acl/acl-filter/name", false
+		return "/acl/acl-filter/name", false, false
 	}
-	return "", false
+	return "", false, false
 }
 
 func splitNormalizedPath(p string) []string {

@@ -1080,7 +1080,7 @@ func (m *Model) handleLeftPaneClick(col, row int, allowPromptRow bool) tea.Cmd {
 				}
 			}
 		} else {
-			lrTarget, _ = inferHeuristicLeafRef(target.SchemaPath, parser.NormalizedPath{KeyValues: clickKeys}, m.cliCtx)
+			lrTarget, _, _ = inferHeuristicLeafRef(target.SchemaPath, parser.NormalizedPath{KeyValues: clickKeys}, m.cliCtx, false)
 		}
 
 		if refVal != "" && lrTarget != "" {

@@ -1839,4 +1839,17 @@ func TestSubinterfaceIndexVsNameLeafRefTargets(t *testing.T) {
 	if len(vxlanNameCands) != 1 || vxlanNameCands[0].Value != "vxlan0.0" {
 		t.Fatalf("expected vxlan-interface state name [vxlan0.0], got %+v", vxlanNameCands)
 	}
+
+	// 4. stripYANGIdentityPrefix strips module prefixes from identityref keys without mangling IPv6/communities.
+	for in, want := range map[string]string{
+		"srl_nokia-common:ipv4-unicast": "ipv4-unicast",
+		"srl_nokia-ospf-types:ospf-v2":  "ospf-v2",
+		"2001:db8::1":                   "2001:db8::1",
+		"65000:100":                     "65000:100",
+		"ethernet-1/1.0":                "ethernet-1/1.0",
+	} {
+		if got := stripYANGIdentityPrefix(in); got != want {
+			t.Errorf("stripYANGIdentityPrefix(%q) = %q, want %q", in, got, want)
+		}
+	}
 }
