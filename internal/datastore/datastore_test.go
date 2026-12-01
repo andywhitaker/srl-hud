@@ -1994,3 +1994,23 @@ func TestRunningModeFiltersUnconfiguredStateInterfacesAndObjects(t *testing.T) {
 		t.Fatalf("expected state mode generic query to return [ethernet-1/13], got %+v", stateLLDP)
 	}
 }
+
+func TestNormalizeCapabilityModelName(t *testing.T) {
+	cases := []struct {
+		in   string
+		want string
+	}{
+		{"urn:nokia.com:srlinux:interfaces:interfaces:srl_nokia-interfaces", "srl_nokia-interfaces"},
+		{"urn:nokia.com:srlinux:aaa:aaa:srl_nokia-aaa", "srl_nokia-aaa"},
+		{"urn:ietf:params:xml:ns:yang:ietf-yang-library:ietf-yang-library", "ietf-yang-library"},
+		{"openconfig-interfaces", "openconfig-interfaces"},
+		{"srl_nokia-bgp@2026-07-31", "srl_nokia-bgp"},
+		{"", ""},
+	}
+	for _, tc := range cases {
+		if got := normalizeCapabilityModelName(tc.in); got != tc.want {
+			t.Errorf("normalizeCapabilityModelName(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+}
+

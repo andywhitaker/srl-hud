@@ -185,6 +185,25 @@ func (idx *Index) ApplyCapabilities(caps *model.DeviceCapabilities) {
 		return
 	}
 
+	// Safety guard: if ActiveModules does not match ANY module in our compiled schema
+	// (e.g. a server reporting only OpenConfig models against a Nokia schema), ignore
+	// ActiveModules rather than collapsing the entire schema to zero nodes.
+	effectiveCaps := caps
+	if len(caps.ActiveModules) > 0 && len(idx.allNodes) > 0 {
+		matchedAny := false
+		for _, rp := range idx.allRootChildren {
+			if n := idx.allNodes[rp]; n != nil && (caps.ActiveModules[n.Module] || (caps.AllowUnlistedCustomModules && n.CustomModule)) {
+				matchedAny = true
+				break
+			}
+		}
+		if !matchedAny {
+			cp := *caps
+			cp.ActiveModules = nil
+			effectiveCaps = &cp
+		}
+	}
+
 	filteredNodes := make(map[string]*model.SchemaNode, len(idx.allNodes))
 	filteredRoot := make([]string, 0, len(idx.allRootChildren))
 	modSet := make(map[string]bool)
@@ -195,7 +214,7 @@ func (idx *Index) ApplyCapabilities(caps *model.DeviceCapabilities) {
 			return true
 		}
 		orig, ok := idx.allNodes[path]
-		if !ok || !nodeAllowedByCaps(orig, caps) {
+		if !ok || !nodeAllowedByCaps(orig, effectiveCaps) {
 			return false
 		}
 
@@ -209,10 +228,10 @@ func (idx *Index) ApplyCapabilities(caps *model.DeviceCapabilities) {
 			}
 			cp.Children = keptChildren
 		}
-		if caps.EnabledFeatures != nil && len(orig.Enums) > 0 && len(orig.EnumIfFeatures) > 0 {
+		if effectiveCaps.EnabledFeatures != nil && len(orig.Enums) > 0 && len(orig.EnumIfFeatures) > 0 {
 			keptEnums := make([]string, 0, len(orig.Enums))
 			for _, ev := range orig.Enums {
-				if exprs := orig.EnumIfFeatures[ev]; len(exprs) > 0 && !EvalAllIfFeatures(exprs, caps.EnabledFeatures) {
+				if exprs := orig.EnumIfFeatures[ev]; len(exprs) > 0 && !EvalAllIfFeatures(exprs, effectiveCaps.EnabledFeatures) {
 					continue
 				}
 				keptEnums = append(keptEnums, ev)
@@ -231,6 +250,11 @@ func (idx *Index) ApplyCapabilities(caps *model.DeviceCapabilities) {
 		if visit(rp) {
 			filteredRoot = append(filteredRoot, rp)
 		}
+	}
+
+	if len(filteredNodes) == 0 && len(idx.allNodes) > 0 {
+		// Never blank out an entire schema on unexpected capability mismatch.
+		return
 	}
 
 	stats := idx.allStats

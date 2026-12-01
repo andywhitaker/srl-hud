@@ -180,12 +180,14 @@ func (p *GNMIProvider) GetDeviceCapabilities(ctx context.Context) (*model.Device
 	}
 
 	// 2. Fetch active YANG module names via gNMI Capabilities RPC.
+	// SR Linux reports Nokia/IETF models as "<namespace-urn>:<module-name>"
+	// (e.g. "urn:nokia.com:srlinux:aaa:aaa:srl_nokia-aaa") and OpenConfig models
+	// as bare module names (e.g. "openconfig-interfaces").
 	capResp, capErr := p.client.Capabilities(p.withAuth(ctx), &gnmi.CapabilityRequest{})
 	if capErr == nil && capResp != nil {
 		mods := make(map[string]bool, len(capResp.GetSupportedModels()))
 		for _, m := range capResp.GetSupportedModels() {
-			name := strings.TrimSpace(m.GetName())
-			if name != "" && !strings.HasPrefix(name, "urn:") {
+			if name := normalizeCapabilityModelName(m.GetName()); name != "" {
 				mods[name] = true
 			}
 		}
@@ -310,11 +312,27 @@ func extractFeatureListFromResponse(resp *gnmi.GetResponse) map[string]bool {
 	return out
 }
 
+func normalizeCapabilityModelName(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	// Strip namespace URN prefix used by SR Linux gNMI Capabilities, e.g.:
+	// "urn:nokia.com:srlinux:interfaces:interfaces:srl_nokia-interfaces" -> "srl_nokia-interfaces"
+	if idx := strings.LastIndexByte(s, ':'); idx >= 0 && idx < len(s)-1 {
+		s = s[idx+1:]
+	}
+	// Strip optional "@revision" suffix if present.
+	if at := strings.IndexByte(s, '@'); at > 0 {
+		s = s[:at]
+	}
+	return strings.TrimSpace(s)
+}
+
 func extractModuleNamesFromResponse(resp *gnmi.GetResponse) map[string]bool {
 	out := make(map[string]bool)
 	addMod := func(raw string) {
-		s := strings.TrimSpace(raw)
-		if s != "" && !strings.HasPrefix(s, "urn:") {
+		if s := normalizeCapabilityModelName(raw); s != "" {
 			out[s] = true
 		}
 	}

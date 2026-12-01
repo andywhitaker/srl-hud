@@ -289,7 +289,25 @@ func TestApplyCapabilitiesFiltersModulesIfFeaturesAndEnums(t *testing.T) {
 		t.Fatalf("filtered identityref enums = %v, want [ip-vrf]", niKindNode.Enums)
 	}
 
-	// 4. Clearing capabilities restores all nodes and enums.
+	// 4. Safety guard: mismatched ActiveModules (e.g. only unrelated modules) must NOT blank out the schema,
+	// while EnabledFeatures filtering still applies.
+	idx.ApplyCapabilities(&model.DeviceCapabilities{
+		ActiveModules: map[string]bool{
+			"openconfig-interfaces": true,
+		},
+		EnabledFeatures: map[string]bool{
+			"evpn": true,
+		},
+		Source: "mismatch-test",
+	})
+	if _, ok := idx.Lookup("/interface"); !ok {
+		t.Fatalf("mismatched ActiveModules must not collapse schema to 0 nodes")
+	}
+	if _, ok := idx.Lookup("/subscriber-management"); ok {
+		t.Fatalf("if-feature filtering should still apply when mismatched ActiveModules is ignored")
+	}
+
+	// 5. Clearing capabilities restores all nodes and enums.
 	idx.ApplyCapabilities(nil)
 	if _, ok := idx.Lookup("/subscriber-management"); !ok {
 		t.Fatalf("expected /subscriber-management restored after ApplyCapabilities(nil)")
