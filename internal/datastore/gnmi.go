@@ -448,20 +448,10 @@ func extractConfiguredChildrenFromResponse(resp *gnmi.GetResponse, reqPath *gnmi
 	reqElems := reqPath.GetElem()
 	targetName := ""
 	var reqKeys map[string]string
-	primaryKey := ""
 	if len(reqElems) > 0 {
 		lastElem := reqElems[len(reqElems)-1]
 		targetName = stripModulePrefix(lastElem.GetName())
 		reqKeys = lastElem.GetKey()
-		if pk, ok := model.DefaultListPrimaryKey(targetName); ok {
-			primaryKey = pk
-		}
-		if primaryKey == "" {
-			for k := range reqKeys {
-				primaryKey = k
-				break
-			}
-		}
 	}
 
 	addKeysFromMap := func(m map[string]any) {
@@ -512,49 +502,67 @@ func extractConfiguredChildrenFromResponse(resp *gnmi.GetResponse, reqPath *gnmi
 				continue
 			}
 
-			// Keyed list element (e.g. /interface[name=ethernet-1/1] or /network-instance[name=default]).
-			if len(reqKeys) > 0 {
-				if objs := extractListObjects(raw, targetName, primaryKey); len(objs) > 0 {
-					chosen := objs[0]
-					for _, obj := range objs {
-						if objectMatchesKeys(obj, reqKeys) {
-							chosen = obj
-							break
+			// Unwrap exact target object without recursively descending into child lists
+			// (SR Linux omits the requested key leaf from keyed Get JSON bodies, so recursing
+			// with extractListObjects would falsely match child lists like network-instance/interface).
+			if obj, ok := unwrapTargetObject(raw, targetName, reqKeys); ok {
+				addKeysFromMap(obj)
+				for k, v := range reqKeys {
+					if v != "" && v != "*" {
+						if clean := stripModulePrefix(strings.TrimSpace(k)); clean != "" {
+							out[clean] = true
 						}
-					}
-					addKeysFromMap(chosen)
-					continue
-				}
-			}
-
-			switch x := raw.(type) {
-			case map[string]any:
-				// Unwrap single-key wrapper matching targetName (e.g. {"srl_nokia-bgp:bgp": {...}}).
-				if len(x) == 1 && targetName != "" {
-					if inner, found := findField(x, targetName); found {
-						if im, ok := inner.(map[string]any); ok {
-							x = im
-						}
-					}
-				}
-				addKeysFromMap(x)
-			case []any:
-				if len(x) > 0 {
-					if firstMap, ok := x[0].(map[string]any); ok {
-						chosen := firstMap
-						for _, item := range x {
-							if im, ok := item.(map[string]any); ok && objectMatchesKeys(im, reqKeys) {
-								chosen = im
-								break
-							}
-						}
-						addKeysFromMap(chosen)
 					}
 				}
 			}
 		}
 	}
 	return out
+}
+
+// unwrapTargetObject extracts the JSON object representing targetName (and optional reqKeys)
+// from a gNMI Get update payload without recursively descending into unrelated child lists.
+func unwrapTargetObject(raw any, targetName string, reqKeys map[string]string) (map[string]any, bool) {
+	pickFromSlice := func(sl []any) (map[string]any, bool) {
+		var first map[string]any
+		for _, item := range sl {
+			im, ok := item.(map[string]any)
+			if !ok {
+				continue
+			}
+			if first == nil {
+				first = im
+			}
+			if len(reqKeys) > 0 && objectMatchesKeys(im, reqKeys) {
+				return im, true
+			}
+		}
+		if first != nil {
+			return first, true
+		}
+		return nil, false
+	}
+
+	switch x := raw.(type) {
+	case map[string]any:
+		// Unwrap single-key envelope matching targetName:
+		// e.g. {"srl_nokia-bgp:bgp": {...}} or {"srl_nokia-interfaces:interface": [{...}]}.
+		if len(x) == 1 && targetName != "" {
+			if inner, found := findField(x, targetName); found {
+				switch iv := inner.(type) {
+				case map[string]any:
+					return iv, true
+				case []any:
+					return pickFromSlice(iv)
+				}
+			}
+		}
+		return x, true
+	case []any:
+		return pickFromSlice(x)
+	default:
+		return nil, false
+	}
 }
 
 // ListInterfaces fetches all interfaces (and their subinterfaces) joined with
@@ -1473,8 +1481,19 @@ func renderPreviewFromResponse(resp *gnmi.GetResponse, reqPath *gnmi.Path) ([]st
 				continue
 			}
 
-			// 1. If the requested path targets a keyed list element, unwrap list wrappers
-			//    (e.g. {"srl_nokia-bgp:group": [{...}]} or {"srl_nokia-network-instance:network-instance": [...]}).
+			// 1. Direct target object or single-key wrapper matching targetName
+			//    (avoids recursively descending into child lists like network-instance/interface
+			//    when SR Linux omits the parent key leaf from the JSON body).
+			if obj, ok := unwrapTargetObject(raw, targetName, reqKeys); ok {
+				if lines := formatObjectPreview(obj, skipKeys...); len(lines) > 0 {
+					return lines, true
+				}
+				if lines := formatObjectPreview(obj); len(lines) > 0 {
+					return lines, true
+				}
+			}
+
+			// 2. Fallback: deeply wrapped ancestor list envelope (e.g. parent container wrapping targetName).
 			if len(reqKeys) > 0 {
 				if objs := extractListObjects(raw, targetName, primaryKey); len(objs) > 0 {
 					chosen := objs[0]
@@ -1493,39 +1512,8 @@ func renderPreviewFromResponse(resp *gnmi.GetResponse, reqPath *gnmi.Path) ([]st
 				}
 			}
 
-			// 2. Direct JSON object map (common for SR Linux keyed Get responses and containers).
-			if m, ok := raw.(map[string]any); ok {
-				// Unwrap single-key wrapper matching targetName (e.g. {"srl_nokia-bgp:bgp": {...}}).
-				if len(m) == 1 {
-					if inner, found := findField(m, targetName); found {
-						if im, ok := inner.(map[string]any); ok {
-							m = im
-						}
-					}
-				}
-				if lines := formatObjectPreview(m, skipKeys...); len(lines) > 0 {
-					return lines, true
-				}
-				if lines := formatObjectPreview(m); len(lines) > 0 {
-					return lines, true
-				}
-				continue
-			}
-
-			// 3. Top-level array of maps (take matching or first entry).
+			// 3. Top-level scalar leaf-list fallback.
 			if sl, ok := raw.([]any); ok && len(sl) > 0 {
-				if firstMap, ok := sl[0].(map[string]any); ok {
-					chosen := firstMap
-					for _, item := range sl {
-						if im, ok := item.(map[string]any); ok && objectMatchesKeys(im, reqKeys) {
-							chosen = im
-							break
-						}
-					}
-					if lines := formatObjectPreview(chosen, skipKeys...); len(lines) > 0 {
-						return lines, true
-					}
-				}
 				if scalars, ok := formatScalarSlice(sl); ok {
 					return []string{fmt.Sprintf("%s [ %s ]", targetName, strings.Join(scalars, " "))}, true
 				}

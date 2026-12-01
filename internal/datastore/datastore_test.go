@@ -2071,6 +2071,29 @@ func TestGetConfiguredChildren(t *testing.T) {
 					},
 				},
 			}, nil
+		case "network-instance":
+			// Real SR Linux keyed gNMI Get omits top-level "name" and embeds child list "interface" whose items only have "name".
+			return &gnmi.GetResponse{
+				Notification: []*gnmi.Notification{
+					{
+						Update: []*gnmi.Update{
+							{
+								Path: req.GetPath()[0],
+								Val: &gnmi.TypedValue{
+									Value: &gnmi.TypedValue_JsonIetfVal{
+										JsonIetfVal: []byte(`{
+											"type": "srl_nokia-network-instance:default",
+											"description": "Default underlay routing instance",
+											"interface": [{"name": "ethernet-1/1.0"}, {"name": "system0.0"}],
+											"protocols": {"srl_nokia-bgp:bgp": {"autonomous-system": 65001}}
+										}`),
+									},
+								},
+							},
+						},
+					},
+				},
+			}, nil
 		default:
 			return nil, status.Error(codes.NotFound, "not found")
 		}
@@ -2104,6 +2127,20 @@ func TestGetConfiguredChildren(t *testing.T) {
 	}
 	if ifSet["mtu"] || ifSet["lag"] {
 		t.Fatalf("expected unconfigured mtu/lag not to be set, got %+v", ifSet)
+	}
+
+	// Real SR Linux /network-instance[name=default] omits top-level "name" and contains child list "interface" with "name".
+	niSet, err := p.GetConfiguredChildren(ctx, "/network-instance[name=default]")
+	if err != nil {
+		t.Fatalf("GetConfiguredChildren(/network-instance[name=default]) err: %v", err)
+	}
+	for _, want := range []string{"name", "type", "description", "interface", "protocols"} {
+		if !niSet[want] {
+			t.Fatalf("expected %q to be marked configured on /network-instance[name=default], got %+v", want, niSet)
+		}
+	}
+	if niSet["static-routes"] || niSet["bridge-table"] {
+		t.Fatalf("expected unconfigured static-routes/bridge-table not to be set, got %+v", niSet)
 	}
 
 	// Missing container returns empty set with nil error.
