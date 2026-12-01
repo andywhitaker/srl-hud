@@ -45,11 +45,13 @@ On-box contextual HUD and click-to-inspect YANG X-Ray TUI wrapper for Nokia SR L
 | Drag vertical divider (`┃`) | Resize CLI vs. HUD split width smoothly with the mouse |
 | `Alt+1` .. `Alt+9` | Complete candidate (or filtered child) 1..9 cleanly into `sr_cli` while typing |
 | Left click on output text (CLI pane) | Inspect clicked line/token in YANG X-Ray (`Alt+Click` also inspects active prompt; clicking from HUD or on blank space just refocuses CLI) |
-| Left click (HUD item) | Complete candidate into `sr_cli`, inspect child (with live value), or copy gNMI path |
+| Left click (HUD row) | Always completes the clicked item (child or candidate) into `sr_cli` |
+| Click `ⓘ` / Right-click (HUD row) | Inspect that item in `2:X-Ray` with its live datastore value |
 | `Backspace` (or click `[← Back]`) | Navigate backward through YANG X-Ray inspection history |
 | `1` / `2` (HUD focused) | Switch HUD mode (`Context` / `YANG X-Ray`) |
 | `Up`/`Down` or `j`/`k` (HUD) | Navigate candidates or scroll X-Ray details |
-| `Enter` (HUD) | Complete selected candidate, inspect child, or follow `LeafRef →` link |
+| `Enter` (HUD) | Complete selected item into `sr_cli` (or follow `LeafRef →` in X-Ray) |
+| `x` (HUD) | Inspect selected `1:Context` item in `2:X-Ray` |
 | `i` (X-Ray) | Type the inspected YANG node keyword straight into `sr_cli` |
 | `c` (HUD) | Copy gNMI path to clipboard via OSC 52 |
 | `Esc` (HUD / Modal) | Close help/search/auth modal or return keyboard focus to `sr_cli` |

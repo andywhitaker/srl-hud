@@ -26,10 +26,11 @@ const (
 
 // hudHit records a clickable row in the rendered right HUD content.
 type hudHit struct {
-	kind       hudHitKind
-	value      string
-	schemaPath string
-	index      int
+	kind          hudHitKind
+	value         string
+	schemaPath    string
+	index         int
+	inspectStartX int // relative X column in HUD where clicking triggers X-Ray inspect (ⓘ icon)
 }
 
 type hudRenderedRow struct {
@@ -1079,9 +1080,9 @@ func (m *Model) buildOverviewRows(w int) []hudRenderedRow {
 	} else if filterTok != "" {
 		add(m.formatAssistHeader(fmt.Sprintf("CHILDREN (%d)", len(children)), filterTok, w), hudHit{})
 	} else {
-		childHdr := fmt.Sprintf("CHILDREN (%d) • Click to X-Ray", len(children))
+		childHdr := fmt.Sprintf("CHILDREN (%d) • Click insert · ⓘ X-Ray", len(children))
 		if m.cliCtx.Datastore == model.DatastoreState {
-			childHdr = fmt.Sprintf("CHILDREN (%d • RO first) • Click X-Ray", len(children))
+			childHdr = fmt.Sprintf("CHILDREN (%d • RO first) • ⓘ X-Ray", len(children))
 		}
 		add(m.styles.sectionTitle.Render(truncatePlain(childHdr, w)), hudHit{})
 	}
@@ -1092,6 +1093,7 @@ func (m *Model) buildOverviewRows(w int) []hudRenderedRow {
 	}
 
 	sel := clampIndex(m.selectedIdx, len(children))
+	inspectCol := max(1, w-1) // right-edge " ⓘ" icon click target (relX >= innerW-1 covers 3 cols)
 	for i, ch := range children {
 		icon := kindIcon(ch.Kind)
 		badge := "RW"
@@ -1100,27 +1102,37 @@ func (m *Model) buildOverviewRows(w int) []hudRenderedRow {
 			badge = "RO"
 			badgeStyle = m.styles.badgeState
 		}
-		nameW := min(20, max(8, w-6))
-		descW := w - 2 - nameW - 4
+		// Reserve 2 columns at right edge for " ⓘ" so icons align cleanly in a vertical column.
+		bodyW := max(8, w-2)
+		nameW := min(20, max(8, bodyW-6))
+		descW := bodyW - 2 - nameW - 4
 		hit := hudHit{
-			kind:       hudHitInspectSchema,
-			value:      ch.Name,
-			schemaPath: ch.Path,
-			index:      i,
+			kind:          hudHitInsertValue,
+			value:         ch.Name,
+			schemaPath:    ch.Path,
+			index:         i,
+			inspectStartX: inspectCol,
 		}
 		if i == sel && m.focus == FocusHUD {
 			plain := icon + " " + padPlainRight(ch.Name, nameW) + " " + badge
 			if descW >= 6 && ch.Description != "" {
 				plain += " " + truncatePlain(firstSentence(ch.Description), descW)
 			}
-			add(m.styles.rowSelected.Render(padPlainRight(plain, w)), hit)
+			rowPlain := padPlainRight(plain, bodyW) + " ⓘ"
+			add(m.styles.rowSelected.Render(padPlainRight(rowPlain, w)), hit)
 		} else {
+			descText := ""
+			if descW >= 6 && ch.Description != "" {
+				descText = truncatePlain(firstSentence(ch.Description), descW)
+			}
 			line := m.styles.accentLink.Render(icon) + " " +
 				m.styles.valueText.Render(padPlainRight(ch.Name, nameW)) + " " +
 				badgeStyle.Render(badge)
-			if descW >= 6 && ch.Description != "" {
-				line += " " + m.styles.muted.Render(truncatePlain(firstSentence(ch.Description), descW))
+			if descText != "" {
+				line += " " + m.styles.muted.Render(descText)
 			}
+			pad := max(0, bodyW-lipgloss.Width(line))
+			line += strings.Repeat(" ", pad) + " " + m.styles.muted.Render("ⓘ")
 			add(line, hit)
 		}
 	}
@@ -1537,7 +1549,8 @@ func (m *Model) buildHelpRows(w int) []hudRenderedRow {
 	addRow("Esc", "Return keyboard focus to CLI")
 	addRow("1 / 2", "Switch Context / X-Ray tab")
 	addRow("↑/↓ or j/k", "Move selection / scroll")
-	addRow("Enter", "Insert choice or X-Ray child")
+	addRow("Enter", "Complete selected item into CLI")
+	addRow("x", "Inspect selected item in X-Ray")
 	addRow("i", "Type X-Ray node into CLI")
 	addRow("c", "Copy gNMI path (OSC 52)")
 	addRow("l", "Expand / collapse Live dock")
@@ -1549,6 +1562,7 @@ func (m *Model) buildHelpRows(w int) []hudRenderedRow {
 
 	add("")
 	add(m.styles.sectionTitle.Render("MOUSE"))
+	addRow("Click HUD", "Complete item (ⓘ / R-Click X-Ray)")
 	addRow("Click CLI", "X-Ray any output/config line")
 	addRow("Drag ┃", "Resize HUD pane width")
 	addRow("Wheel", "Scroll active pane or HUD")

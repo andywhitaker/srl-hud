@@ -716,6 +716,10 @@ func (m *Model) handleHUDKeyMsg(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 					m.focus = FocusCLI
 					return m, nil
 				}
+			case 'x':
+				if m.activeTab == HUDTabContext {
+					return m, m.inspectSelectedInXRay()
+				}
 			case '?':
 				m.toggleHelp()
 				return m, nil
@@ -773,10 +777,199 @@ func (m *Model) activateSelectedHUDItem() (tea.Model, tea.Cmd) {
 		children := m.visibleOverviewChildren()
 		if len(children) > 0 {
 			idx := clampIndex(m.selectedIdx, len(children))
-			return m, m.inspectChildSchemaPath(children[idx])
+			m.injectCandidateCompletion(children[idx].Name)
+			m.focus = FocusCLI
 		}
+		return m, nil
 	}
 	return m, nil
+}
+
+// inspectSelectedInXRay opens the currently selected 1:Context item in 2:X-Ray (triggered by 'x' in HUD).
+func (m *Model) inspectSelectedInXRay() tea.Cmd {
+	switch m.resolved.ViewKind {
+	case HUDViewOverview:
+		children := m.visibleOverviewChildren()
+		if len(children) > 0 {
+			idx := clampIndex(m.selectedIdx, len(children))
+			return m.inspectChildSchemaPath(children[idx])
+		}
+	case HUDViewPolicyLeafRef:
+		pols := m.visiblePolicies()
+		if len(pols) > 0 {
+			idx := clampIndex(m.selectedIdx, len(pols))
+			return m.inspectPolicyInXRay(pols[idx].Name)
+		}
+	case HUDViewGenericLeafRef:
+		items := m.visibleGenericCandidates()
+		if len(items) > 0 {
+			idx := clampIndex(m.selectedIdx, len(items))
+			return m.inspectCandidateInXRay(items[idx])
+		}
+	case HUDViewInterfaceLeafRef:
+		subs := m.visibleSubinterfaces()
+		if len(subs) > 0 {
+			idx := clampIndex(m.selectedIdx, len(subs))
+			return m.inspectSubinterfaceInXRay(subs[idx])
+		}
+	case HUDViewEnumOrConstraint:
+		if m.resolved.EnumNode != nil {
+			return m.inspectChildSchemaPath(m.resolved.EnumNode)
+		}
+		if m.resolved.Node != nil {
+			return m.inspectChildSchemaPath(m.resolved.Node)
+		}
+	}
+	if m.resolved.Node != nil {
+		return m.inspectSchemaPath(m.resolved.Node.Path)
+	}
+	return nil
+}
+
+// inspectHitInXRay opens a clicked/right-clicked 1:Context HUD row in 2:X-Ray.
+func (m *Model) inspectHitInXRay(hit hudHit) tea.Cmd {
+	m.search.open = false
+	m.helpOpen = false
+	if hit.schemaPath != "" {
+		if childNode := m.lookupSchemaWithFallback(hit.schemaPath); childNode != nil {
+			return m.inspectChildSchemaPath(childNode)
+		}
+		return m.inspectSchemaPath(hit.schemaPath)
+	}
+	switch hit.kind {
+	case hudHitInsertPolicy:
+		if hit.value != "" {
+			return m.inspectPolicyInXRay(hit.value)
+		}
+	case hudHitInsertValue:
+		switch m.resolved.ViewKind {
+		case HUDViewGenericLeafRef:
+			items := m.visibleGenericCandidates()
+			if hit.index >= 0 && hit.index < len(items) {
+				return m.inspectCandidateInXRay(items[hit.index])
+			}
+		case HUDViewInterfaceLeafRef:
+			subs := m.visibleSubinterfaces()
+			if hit.index >= 0 && hit.index < len(subs) {
+				return m.inspectSubinterfaceInXRay(subs[hit.index])
+			}
+		case HUDViewEnumOrConstraint:
+			if m.resolved.EnumNode != nil {
+				return m.inspectChildSchemaPath(m.resolved.EnumNode)
+			}
+		}
+	}
+	if m.resolved.Node != nil {
+		return m.inspectSchemaPath(m.resolved.Node.Path)
+	}
+	return nil
+}
+
+func (m *Model) inspectPolicyInXRay(policyName string) tea.Cmd {
+	concrete := fmt.Sprintf("/routing-policy/policy[name=%s]", policyName)
+	schemaPath := "/routing-policy/policy"
+	m.pushXRayHistory(schemaPath, concrete, policyName)
+	m.activeTab = HUDTabXRay
+	m.xrayScroll = 0
+	m.xrayDatastore = m.cliCtx.Datastore
+	m.xrayNode = m.lookupSchemaWithFallback(schemaPath)
+	m.xrayTarget = &model.ClickedTarget{
+		SchemaPath:        schemaPath,
+		ReconstructedPath: concrete,
+		ReferencedValue:   policyName,
+		Source:            model.ClickSourceUnknown,
+	}
+	m.xrayStateValue = ""
+	m.xrayStateErr = nil
+	m.xrayStateLoading = false
+	m.xrayPolicy = nil
+	m.xrayPolicyLoading = false
+	m.xrayPrefixSet = nil
+	m.xrayObjectPath = ""
+	m.xrayObjectPreview = nil
+	m.xrayObjectLoading = false
+	m.xrayObjectErr = nil
+	if m.dataConnected() {
+		m.xrayFetchSeq++
+		seq := m.xrayFetchSeq
+		m.xrayPolicyLoading = true
+		return fetchPolicyDetailCmd(m.cfg.Data, seq, policyName)
+	}
+	return nil
+}
+
+func (m *Model) inspectCandidateInXRay(cand model.LeafRefCandidate) tea.Cmd {
+	schemaPath := m.resolved.SchemaPath
+	if m.resolved.LeafRefTarget != "" {
+		if idx := strings.LastIndexByte(m.resolved.LeafRefTarget, '/'); idx > 0 {
+			schemaPath = m.resolved.LeafRefTarget[:idx]
+		}
+	}
+	concrete := cand.ConcretePath
+	if concrete == "" {
+		concrete = schemaPath
+	}
+	m.pushXRayHistory(schemaPath, concrete, cand.Value)
+	m.activeTab = HUDTabXRay
+	m.xrayScroll = 0
+	m.xrayDatastore = m.cliCtx.Datastore
+	m.xrayNode = m.lookupSchemaWithFallback(schemaPath)
+	m.xrayTarget = &model.ClickedTarget{
+		SchemaPath:        schemaPath,
+		ReconstructedPath: concrete,
+		ReferencedValue:   cand.Value,
+		Source:            model.ClickSourceUnknown,
+	}
+	m.xrayStateValue = ""
+	m.xrayStateErr = nil
+	m.xrayStateLoading = false
+	m.xrayPolicy = nil
+	m.xrayPolicyLoading = false
+	m.xrayPrefixSet = nil
+	m.xrayObjectPath = concrete
+	m.xrayObjectPreview = append([]string(nil), cand.PreviewLines...)
+	m.xrayObjectLoading = false
+	m.xrayObjectErr = nil
+	if m.dataConnected() && concrete != "" && concrete != "/" && len(m.xrayObjectPreview) == 0 {
+		m.xrayFetchSeq++
+		seq := m.xrayFetchSeq
+		m.xrayStateLoading = true
+		return fetchDatastoreValueCmd(m.cfg.Data, seq, concrete, m.cliCtx.Datastore)
+	}
+	return nil
+}
+
+func (m *Model) inspectSubinterfaceInXRay(sub model.SubinterfaceInfo) tea.Cmd {
+	schemaPath := "/interface/subinterface"
+	concrete := fmt.Sprintf("/interface[name=%s]/subinterface[index=%d]", sub.InterfaceName, sub.Index)
+	m.pushXRayHistory(schemaPath, concrete, sub.Name)
+	m.activeTab = HUDTabXRay
+	m.xrayScroll = 0
+	m.xrayDatastore = m.cliCtx.Datastore
+	m.xrayNode = m.lookupSchemaWithFallback(schemaPath)
+	m.xrayTarget = &model.ClickedTarget{
+		SchemaPath:        schemaPath,
+		ReconstructedPath: concrete,
+		ReferencedValue:   sub.Name,
+		Source:            model.ClickSourceUnknown,
+	}
+	m.xrayStateValue = ""
+	m.xrayStateErr = nil
+	m.xrayStateLoading = false
+	m.xrayPolicy = nil
+	m.xrayPolicyLoading = false
+	m.xrayPrefixSet = nil
+	m.xrayObjectPath = ""
+	m.xrayObjectPreview = nil
+	m.xrayObjectLoading = false
+	m.xrayObjectErr = nil
+	if m.dataConnected() {
+		m.xrayFetchSeq++
+		seq := m.xrayFetchSeq
+		m.xrayStateLoading = true
+		return fetchDatastoreValueCmd(m.cfg.Data, seq, concrete, m.cliCtx.Datastore)
+	}
+	return nil
 }
 
 // handleMouseMsg processes left-pane Click-to-Inspect YANG X-Ray, right-pane HUD clicks,
@@ -838,6 +1031,19 @@ func (m *Model) handleMouseMsg(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 				m.leftScrollOffset = sbLen
 			}
 			return m, nil
+		}
+		return m, nil
+	}
+
+	// Right-click on any right-HUD suggestion row opens it in 2:X-Ray.
+	if msg.Action == tea.MouseActionPress && msg.Button == tea.MouseButtonRight {
+		if lay.ShowHUD && msg.X > lay.LeftW && msg.Y > 0 && msg.Y < lay.BodyH {
+			if len(m.hudHits) != lay.BodyH {
+				_ = m.renderHUD(lay.RightW, lay.BodyH)
+			}
+			if msg.Y < len(m.hudHits) && m.hudHits[msg.Y].kind != hudHitNone {
+				return m, m.inspectHitInXRay(m.hudHits[msg.Y])
+			}
 		}
 		return m, nil
 	}
@@ -918,6 +1124,10 @@ func (m *Model) handleMouseMsg(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 		}
 		if msg.Y < len(m.hudHits) {
 			hit := m.hudHits[msg.Y]
+			// Clicking the right-edge ⓘ icon on any row opens it in 2:X-Ray.
+			if hit.kind != hudHitNone && hit.inspectStartX > 0 && relX >= hit.inspectStartX {
+				return m, m.inspectHitInXRay(hit)
+			}
 			switch hit.kind {
 			case hudHitInsertValue:
 				m.selectedIdx = hit.index

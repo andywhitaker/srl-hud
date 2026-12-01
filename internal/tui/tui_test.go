@@ -2556,16 +2556,18 @@ func TestCalmUXTwoZonePinHelpLiveChildXRay(t *testing.T) {
 		t.Fatalf("expected F1 to open Quick Help")
 	}
 	helpView := parser.StripANSI(m.View())
-	for _, want := range []string{"QUICK HELP", "GLOBAL SHORTCUTS", "SESSION INFO", "▼"} {
+	for _, want := range []string{"QUICK HELP", "GLOBAL SHORTCUTS", "WHEN HUD IS FOCUSED", "▼"} {
 		if !strings.Contains(helpView, want) {
 			t.Errorf("F1 Quick Help view missing %q:\n%s", want, helpView)
 		}
 	}
-	// Scrolling down in Quick Help reveals the Version & YANG stats rows.
+	// Scrolling down in Quick Help reveals the SESSION INFO, Version & YANG stats rows.
 	m.Update(tea.KeyMsg{Type: tea.KeyPgDown})
 	helpScrolled := parser.StripANSI(m.View())
-	if !strings.Contains(helpScrolled, "0.1.0-test") {
-		t.Errorf("scrolled F1 Quick Help view missing version '0.1.0-test':\n%s", helpScrolled)
+	for _, want := range []string{"SESSION INFO", "0.1.0-test"} {
+		if !strings.Contains(helpScrolled, want) {
+			t.Errorf("scrolled F1 Quick Help view missing %q:\n%s", want, helpScrolled)
+		}
 	}
 	m.Update(tea.KeyMsg{Type: tea.KeyEsc})
 	if m.HelpOpen() {
@@ -3063,5 +3065,108 @@ func TestNoLiveFlagHUDFallbackKeysAndDirtyCandidateCue(t *testing.T) {
 	_, cmd = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'m'}})
 	if !m.MouseEnabled() || cmd == nil {
 		t.Fatalf("expected second 'm' when HUD focused to re-enable mouse capture")
+	}
+}
+
+func TestConsistentClickCompleteAndInspectIconXRay(t *testing.T) {
+	dp := newMockDataProvider()
+	dp.stateValues["/interface[name=ethernet-1/1]/description"] = "Uplink to spine1"
+
+	var sent string
+	m, err := NewModel(Config{
+		Schema:         newMockSchema(),
+		Data:           dp,
+		InitialHUDOpen: true,
+		ColorMode:      "none",
+	})
+	if err != nil {
+		t.Fatalf("NewModel: %v", err)
+	}
+	m.writeInput = func(b []byte) error {
+		sent += string(b)
+		return nil
+	}
+	m.Update(tea.WindowSizeMsg{Width: 140, Height: 40})
+
+	// 1. Inside `interface ethernet-1/1`, type "sub" -> CHILDREN filters to `subinterface` with right-edge ⓘ icon.
+	m.FeedVTOutput([]byte("--{ candidate shared default }--[ interface ethernet-1/1 ]--\r\nA:root@leaf1# sub"))
+	runCmd(m, m.EvaluateContextNow())
+	view := parser.StripANSI(m.View())
+	if !strings.Contains(view, "subinterface") || !strings.Contains(view, "ⓘ") {
+		t.Fatalf("expected subinterface row with ⓘ icon, got:\n%s", view)
+	}
+
+	// Find the rendered row index for subinterface in m.hudHits.
+	subRow := -1
+	for y, h := range m.hudHits {
+		if h.value == "subinterface" {
+			subRow = y
+			break
+		}
+	}
+	if subRow < 0 {
+		t.Fatalf("could not locate subinterface hit row in m.hudHits")
+	}
+
+	// 2. Left-clicking the row's name completes "sub" -> "interface " into sr_cli (does NOT hijack to X-Ray!).
+	lay := m.Layout()
+	m.Update(tea.MouseMsg{X: lay.LeftW + 4, Y: subRow, Button: tea.MouseButtonLeft, Action: tea.MouseActionPress})
+	if sent != "interface " {
+		t.Fatalf("left-click on CHILDREN row 'subinterface' sent %q, want %q", sent, "interface ")
+	}
+	if m.ActiveTab() != HUDTabContext || m.Focus() != FocusCLI {
+		t.Fatalf("expected left-click completion to stay on 1:Context and focus CLI, got tab=%v focus=%v", m.ActiveTab(), m.Focus())
+	}
+
+	// 3. Left-clicking the right-edge ⓘ icon opens `subinterface` in 2:X-Ray!
+	m.Update(tea.MouseMsg{X: lay.TotalW - 2, Y: subRow, Button: tea.MouseButtonLeft, Action: tea.MouseActionPress})
+	if m.ActiveTab() != HUDTabXRay || m.XRayNode() == nil || m.XRayNode().Name != "subinterface" {
+		t.Fatalf("expected clicking ⓘ icon to open subinterface in 2:X-Ray, got tab=%v node=%+v", m.ActiveTab(), m.XRayNode())
+	}
+
+	// 4. Back on 1:Context with idle prompt: Enter completes selected child, 'x' inspects in X-Ray,
+	//    and right-click on any row inspects in X-Ray with live datastore value!
+	m.activeTab = HUDTabContext
+	sent = ""
+	m.FeedVTOutput([]byte("\x1b[2J\x1b[H--{ running }--[ interface ethernet-1/1 ]--\r\nA:root@leaf1# "))
+	runCmd(m, m.EvaluateContextNow())
+	_ = m.View()
+
+	descRow := -1
+	for y, h := range m.hudHits {
+		if h.value == "description" {
+			descRow = y
+			break
+		}
+	}
+	if descRow < 0 {
+		t.Fatalf("could not locate description hit row")
+	}
+
+	// Right-click on `description` -> opens in 2:X-Ray with live value "Uplink to spine1"!
+	_, cmd := m.Update(tea.MouseMsg{X: lay.LeftW + 5, Y: descRow, Button: tea.MouseButtonRight, Action: tea.MouseActionPress})
+	runCmd(m, cmd)
+	if m.ActiveTab() != HUDTabXRay || m.XRayNode() == nil || m.XRayNode().Name != "description" {
+		t.Fatalf("expected right-click on description to open X-Ray, got tab=%v node=%+v", m.ActiveTab(), m.XRayNode())
+	}
+	xrayView := parser.StripANSI(m.View())
+	if !strings.Contains(xrayView, "Uplink to spine1") {
+		t.Fatalf("expected right-click X-Ray on child to load live value 'Uplink to spine1', got:\n%s", xrayView)
+	}
+
+	// Switch back to 1:Context, focus HUD, press Enter -> completes selected child into CLI; press 'x' -> opens X-Ray.
+	m.activeTab = HUDTabContext
+	m.focus = FocusHUD
+	m.selectedIdx = 0
+	sent = ""
+	m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	if sent == "" || m.Focus() != FocusCLI {
+		t.Fatalf("expected Enter on CHILDREN when HUD focused to complete child into CLI, sent=%q focus=%v", sent, m.Focus())
+	}
+	m.focus = FocusHUD
+	_, cmd = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'x'}})
+	runCmd(m, cmd)
+	if m.ActiveTab() != HUDTabXRay {
+		t.Fatalf("expected 'x' in HUD to open selected child in 2:X-Ray, got tab=%v", m.ActiveTab())
 	}
 }
