@@ -340,3 +340,10 @@ type DataProvider interface {
 	// Close releases underlying connections and resources.
 	Close() error
 }
+
+// DeviceCapabilitiesProvider is an optional interface implemented by live DataProvider
+// implementations (such as GNMIProvider) that can query the running SR Linux device's
+// active YANG modules and enabled YANG features.
+type DeviceCapabilitiesProvider interface {
+	GetDeviceCapabilities(ctx context.Context) (*DeviceCapabilities, error)
+}

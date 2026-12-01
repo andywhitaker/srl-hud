@@ -6,13 +6,17 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"srl-hud/internal/model"
 )
 
-// Compile-time assertion that *Index implements model.SchemaIndex.
-var _ model.SchemaIndex = (*Index)(nil)
+// Compile-time assertions that *Index implements model.SchemaIndex and model.CapabilityFilterable.
+var (
+	_ model.SchemaIndex          = (*Index)(nil)
+	_ model.CapabilityFilterable = (*Index)(nil)
+)
 
 // Options configures how LoadOrBuild discovers, parses, and caches SR Linux YANG schemas.
 type Options struct {
@@ -30,12 +34,22 @@ type Options struct {
 	ForceRebuild bool
 }
 
-// Index is an immutable, concurrency-safe compiled SR Linux YANG schema index
-// implementing model.SchemaIndex.
+// Index is a concurrency-safe compiled SR Linux YANG schema index implementing
+// model.SchemaIndex and model.CapabilityFilterable.
+//
+// allNodes/allRootChildren hold the complete unfiltered YANG tree (persisted in the
+// disk cache), while nodes/rootChildren hold the currently active view filtered by
+// the running device's active modules and enabled YANG features.
 type Index struct {
+	mu              sync.RWMutex
+	allNodes        map[string]*model.SchemaNode
+	allRootChildren []string
+	allStats        model.SchemaStats
+
 	nodes        map[string]*model.SchemaNode
 	rootChildren []string
 	stats        model.SchemaStats
+	capabilities *model.DeviceCapabilities
 }
 
 // DefaultModelDirs returns the standard on-box SR Linux YANG model search directories.
@@ -112,11 +126,7 @@ func LoadOrBuild(opts Options) (*Index, error) {
 			if len(stats.SourceDirs) == 0 {
 				stats.SourceDirs = existingDirs
 			}
-			return &Index{
-				nodes:        nodes,
-				rootChildren: payload.RootChild,
-				stats:        stats,
-			}, nil
+			return newIndex(nodes, payload.RootChild, stats), nil
 		}
 	}
 
@@ -126,8 +136,8 @@ func LoadOrBuild(opts Options) (*Index, error) {
 	}
 
 	if opts.CachePath != "" {
-		flatNodes := make([]model.SchemaNode, 0, len(idx.nodes))
-		for _, n := range idx.nodes {
+		flatNodes := make([]model.SchemaNode, 0, len(idx.allNodes))
+		for _, n := range idx.allNodes {
 			if n != nil {
 				flatNodes = append(flatNodes, *n)
 			}
@@ -136,8 +146,8 @@ func LoadOrBuild(opts Options) (*Index, error) {
 			Version:     cacheFormatVersion,
 			Fingerprint: fingerprint,
 			Nodes:       flatNodes,
-			RootChild:   idx.rootChildren,
-			Stats:       idx.stats,
+			RootChild:   idx.allRootChildren,
+			Stats:       idx.allStats,
 		}
 		// Best-effort cache write; ignore read-only / permission failures.
 		_ = saveCache(opts.CachePath, payload)
@@ -146,9 +156,137 @@ func LoadOrBuild(opts Options) (*Index, error) {
 	return idx, nil
 }
 
+func newIndex(nodes map[string]*model.SchemaNode, rootChildren []string, stats model.SchemaStats) *Index {
+	return &Index{
+		allNodes:        nodes,
+		allRootChildren: rootChildren,
+		allStats:        stats,
+		nodes:           nodes,
+		rootChildren:    rootChildren,
+		stats:           stats,
+	}
+}
+
+// ApplyCapabilities filters the active schema view to match the running device's
+// active YANG modules and enabled YANG features (RFC 7950 §7.20.2).
+// Passing nil or an empty DeviceCapabilities restores the full unfiltered schema.
+func (idx *Index) ApplyCapabilities(caps *model.DeviceCapabilities) {
+	if idx == nil {
+		return
+	}
+	idx.mu.Lock()
+	defer idx.mu.Unlock()
+
+	if caps == nil || (len(caps.ActiveModules) == 0 && caps.EnabledFeatures == nil) {
+		idx.nodes = idx.allNodes
+		idx.rootChildren = idx.allRootChildren
+		idx.stats = idx.allStats
+		idx.capabilities = nil
+		return
+	}
+
+	filteredNodes := make(map[string]*model.SchemaNode, len(idx.allNodes))
+	filteredRoot := make([]string, 0, len(idx.allRootChildren))
+	modSet := make(map[string]bool)
+
+	var visit func(path string) bool
+	visit = func(path string) bool {
+		if _, already := filteredNodes[path]; already {
+			return true
+		}
+		orig, ok := idx.allNodes[path]
+		if !ok || !nodeAllowedByCaps(orig, caps) {
+			return false
+		}
+
+		cp := *orig
+		if len(orig.Children) > 0 {
+			keptChildren := make([]string, 0, len(orig.Children))
+			for _, childPath := range orig.Children {
+				if visit(childPath) {
+					keptChildren = append(keptChildren, childPath)
+				}
+			}
+			cp.Children = keptChildren
+		}
+		if caps.EnabledFeatures != nil && len(orig.Enums) > 0 && len(orig.EnumIfFeatures) > 0 {
+			keptEnums := make([]string, 0, len(orig.Enums))
+			for _, ev := range orig.Enums {
+				if exprs := orig.EnumIfFeatures[ev]; len(exprs) > 0 && !EvalAllIfFeatures(exprs, caps.EnabledFeatures) {
+					continue
+				}
+				keptEnums = append(keptEnums, ev)
+			}
+			cp.Enums = keptEnums
+		}
+
+		filteredNodes[path] = &cp
+		if cp.Module != "" {
+			modSet[cp.Module] = true
+		}
+		return true
+	}
+
+	for _, rp := range idx.allRootChildren {
+		if visit(rp) {
+			filteredRoot = append(filteredRoot, rp)
+		}
+	}
+
+	stats := idx.allStats
+	stats.TotalNodes = len(filteredNodes)
+	stats.FilteredOut = len(idx.allNodes) - len(filteredNodes)
+	if len(modSet) > 0 {
+		stats.Modules = len(modSet)
+	}
+	stats.Lists = 0
+	stats.Leaves = 0
+	stats.LeafRefs = 0
+	for _, n := range filteredNodes {
+		switch n.Kind {
+		case model.NodeKindList:
+			stats.Lists++
+		case model.NodeKindLeaf, model.NodeKindLeafList:
+			stats.Leaves++
+		}
+		if n.LeafRefTarget != "" {
+			stats.LeafRefs++
+		}
+	}
+	stats.CapabilitiesSource = caps.Source
+	stats.EnabledFeatures = len(caps.EnabledFeatures)
+
+	idx.nodes = filteredNodes
+	idx.rootChildren = filteredRoot
+	idx.stats = stats
+	idx.capabilities = caps
+}
+
+func nodeAllowedByCaps(n *model.SchemaNode, caps *model.DeviceCapabilities) bool {
+	if n == nil {
+		return false
+	}
+	if len(caps.ActiveModules) > 0 && n.Module != "" {
+		if !caps.ActiveModules[n.Module] && !(caps.AllowUnlistedCustomModules && n.CustomModule) {
+			return false
+		}
+	}
+	if caps.EnabledFeatures != nil && len(n.IfFeatures) > 0 {
+		if !EvalAllIfFeatures(n.IfFeatures, caps.EnabledFeatures) {
+			return false
+		}
+	}
+	return true
+}
+
 // Lookup retrieves the SchemaNode at the given YANG path (normalized automatically).
 func (idx *Index) Lookup(path string) (*model.SchemaNode, bool) {
-	if idx == nil || len(idx.nodes) == 0 {
+	if idx == nil {
+		return nil, false
+	}
+	idx.mu.RLock()
+	defer idx.mu.RUnlock()
+	if len(idx.nodes) == 0 {
 		return nil, false
 	}
 	norm := model.NormalizePath(path)
@@ -159,7 +297,12 @@ func (idx *Index) Lookup(path string) (*model.SchemaNode, bool) {
 // Children returns the direct child SchemaNodes under the given normalized YANG path
 // in deterministic lexicographical order. Passing "/" or "" returns top-level nodes.
 func (idx *Index) Children(path string) []*model.SchemaNode {
-	if idx == nil || len(idx.nodes) == 0 {
+	if idx == nil {
+		return nil
+	}
+	idx.mu.RLock()
+	defer idx.mu.RUnlock()
+	if len(idx.nodes) == 0 {
 		return nil
 	}
 	norm := model.NormalizePath(path)
@@ -195,7 +338,7 @@ func (idx *Index) ResolveLeafRef(node *model.SchemaNode) (*model.SchemaNode, boo
 // Search performs fast local fuzzy/substring search across all indexed YANG paths,
 // names, and descriptions, returning up to limit best-matching SchemaNodes.
 func (idx *Index) Search(query string, limit int) []*model.SchemaNode {
-	if idx == nil || len(idx.nodes) == 0 {
+	if idx == nil {
 		return nil
 	}
 	if limit <= 0 {
@@ -208,6 +351,12 @@ func (idx *Index) Search(query string, limit int) []*model.SchemaNode {
 			children = children[:limit]
 		}
 		return children
+	}
+
+	idx.mu.RLock()
+	defer idx.mu.RUnlock()
+	if len(idx.nodes) == 0 {
+		return nil
 	}
 
 	terms := strings.Fields(q)
@@ -300,6 +449,8 @@ func (idx *Index) Stats() model.SchemaStats {
 	if idx == nil {
 		return model.SchemaStats{}
 	}
+	idx.mu.RLock()
+	defer idx.mu.RUnlock()
 	s := idx.stats
 	if len(idx.stats.SourceDirs) > 0 {
 		s.SourceDirs = append([]string(nil), idx.stats.SourceDirs...)

@@ -317,6 +317,17 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case authResultMsg:
 		return m.handleAuthResultMsg(msg)
 
+	case deviceCapsLoadedMsg:
+		if msg.caps != nil {
+			if filterable, ok := m.cfg.Schema.(model.CapabilityFilterable); ok {
+				filterable.ApplyCapabilities(msg.caps)
+				if cmd := m.EvaluateContextNow(); cmd != nil {
+					return m, cmd
+				}
+			}
+		}
+		return m, nil
+
 	case contextDebounceMsg:
 		if msg.seq != m.debounceSeq {
 			return m, nil

@@ -43,6 +43,20 @@ type SchemaNode struct {
 	// Enums lists allowed enum identifiers when DataType is an enumeration or union thereof.
 	Enums []string
 
+	// EnumIfFeatures maps specific enum, bit, or identity values in Enums to their
+	// YANG if-feature boolean expressions when those individual values are feature-gated.
+	EnumIfFeatures map[string][]string
+
+	// IfFeatures holds YANG if-feature boolean expressions (RFC 7950 §7.20.2) that must
+	// evaluate to true for this node to exist on the running device, including expressions
+	// inherited from enclosing containers, lists, choices, cases, uses, and augments.
+	IfFeatures []string
+
+	// CustomModule is true when this node was loaded from a custom/on-box model directory
+	// (e.g. /etc/opt/srlinux/models) rather than /opt/srlinux/models, so fallback config.json
+	// module lists never hide newly installed NDK extension schemas before a config save.
+	CustomModule bool
+
 	// Range holds any numeric/length range constraint expression (e.g. "1..65535").
 	Range string
 
@@ -111,14 +125,44 @@ func (n *SchemaNode) IsState() bool {
 
 // SchemaStats summarizes a loaded YANG SchemaIndex.
 type SchemaStats struct {
-	TotalNodes   int
-	Modules      int
-	Lists        int
-	Leaves       int
-	LeafRefs     int
-	SourceDirs   []string
-	LoadDuration time.Duration
-	Warnings     int
+	TotalNodes         int
+	FilteredOut        int
+	Modules            int
+	Lists              int
+	Leaves             int
+	LeafRefs           int
+	SourceDirs         []string
+	LoadDuration       time.Duration
+	Warnings           int
+	CapabilitiesSource string
+	EnabledFeatures    int
+}
+
+// DeviceCapabilities captures the active YANG modules and enabled YANG features
+// reported by a running SR Linux device (from gNMI /system/features + Capabilities/yang-library
+// or on-box /etc/opt/srlinux/config.json _preamble).
+type DeviceCapabilities struct {
+	// ActiveModules is the set of YANG module names loaded on the running device.
+	// Nil/empty disables module-level filtering.
+	ActiveModules map[string]bool
+
+	// EnabledFeatures is the set of enabled YANG feature names (unprefixed, e.g. "evpn",
+	// "trident3", "platform-7220-d2"). Nil disables if-feature filtering.
+	EnabledFeatures map[string]bool
+
+	// AllowUnlistedCustomModules keeps nodes marked CustomModule=true visible even when
+	// ActiveModules does not list their module (e.g. when capabilities come from an older
+	// saved /etc/opt/srlinux/config.json before a newly installed NDK app was saved).
+	AllowUnlistedCustomModules bool
+
+	// Source describes where capabilities were discovered (e.g. "gnmi", "/etc/opt/srlinux/config.json").
+	Source string
+}
+
+// CapabilityFilterable is an optional interface implemented by SchemaIndex implementations
+// that support dynamic device-capability filtering (active modules + YANG if-feature).
+type CapabilityFilterable interface {
+	ApplyCapabilities(caps *DeviceCapabilities)
 }
 
 // SchemaIndex provides read-only lookup over compiled SR Linux YANG models.

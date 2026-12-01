@@ -1,6 +1,7 @@
 package tui
 
 import (
+	"context"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -33,6 +34,29 @@ type authResultMsg struct {
 	provider model.DataProvider
 	username string
 	err      error
+}
+
+type deviceCapsLoadedMsg struct {
+	caps *model.DeviceCapabilities
+}
+
+func fetchDeviceCapabilitiesCmd(data model.DataProvider, idx model.SchemaIndex) tea.Cmd {
+	capProvider, ok := data.(model.DeviceCapabilitiesProvider)
+	if !ok || data == nil {
+		return nil
+	}
+	if _, ok := idx.(model.CapabilityFilterable); !ok {
+		return nil
+	}
+	return func() tea.Msg {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		caps, err := capProvider.GetDeviceCapabilities(ctx)
+		if err != nil || caps == nil {
+			return deviceCapsLoadedMsg{}
+		}
+		return deviceCapsLoadedMsg{caps: caps}
+	}
 }
 
 // openAuthModal opens the interactive F4 gNMI login modal, pre-filling only the username
@@ -230,6 +254,9 @@ func (m *Model) handleAuthResultMsg(msg authResultMsg) (tea.Model, tea.Cmd) {
 	m.genericErr = nil
 
 	var cmds []tea.Cmd
+	if cmd := fetchDeviceCapabilitiesCmd(m.cfg.Data, m.cfg.Schema); cmd != nil {
+		cmds = append(cmds, cmd)
+	}
 	if cmd := m.EvaluateContextNow(); cmd != nil {
 		cmds = append(cmds, cmd)
 	}

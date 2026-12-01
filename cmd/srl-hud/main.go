@@ -1,12 +1,14 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"flag"
 	"fmt"
 	"os"
 	"os/exec"
 	"strings"
+	"time"
 
 	"srl-hud/internal/datastore"
 	"srl-hud/internal/model"
@@ -140,6 +142,27 @@ func run(args []string) int {
 		_ = dataProvider.Close()
 	}()
 
+	// Filter YANG schema to the running SR Linux device's active modules and enabled
+	// if-feature flags so only commands valid for this chassis/platform are suggested.
+	if schemaIdx != nil {
+		var caps *model.DeviceCapabilities
+		if gnmiProvider != nil && gnmiProvider.Connected() {
+			capCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			if liveCaps, err := gnmiProvider.GetDeviceCapabilities(capCtx); err == nil && liveCaps != nil {
+				caps = liveCaps
+			}
+			cancel()
+		}
+		if caps == nil && usesSRLinuxSystemModels(dirs) {
+			if cfgCaps, err := schema.LoadDeviceCapabilitiesFromConfigFile(schema.DefaultSRLinuxConfigPath); err == nil && cfgCaps != nil {
+				caps = cfgCaps
+			}
+		}
+		if caps != nil {
+			schemaIdx.ApplyCapabilities(caps)
+		}
+	}
+
 	defaultUser := strings.TrimSpace(*username)
 	if defaultUser == "" {
 		defaultUser = strings.TrimSpace(os.Getenv("SRL_HUD_USER"))
@@ -176,6 +199,15 @@ func run(args []string) int {
 		return 1
 	}
 	return 0
+}
+
+func usesSRLinuxSystemModels(dirs []string) bool {
+	for _, d := range dirs {
+		if strings.HasPrefix(strings.TrimSpace(d), "/opt/srlinux/models") {
+			return true
+		}
+	}
+	return false
 }
 
 func resolveChildCommand(cmdFlag string, positional []string) []string {

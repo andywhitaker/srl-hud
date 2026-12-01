@@ -139,6 +139,16 @@ func buildIndex(files []fileEntry, existingDirs, searchDirs []string, start time
 
 	var warnings int
 	parsedFiles := 0
+	// Track files loaded from custom/on-box model directories (e.g. /etc/opt/srlinux/models)
+	// when standard /opt/srlinux/models is also present.
+	hasSystemModels := false
+	for _, d := range existingDirs {
+		if strings.HasPrefix(d, "/opt/srlinux/models") {
+			hasSystemModels = true
+			break
+		}
+	}
+	customFileSet := make(map[string]bool)
 
 	for _, f := range files {
 		base := filepath.Base(f.Path)
@@ -163,6 +173,9 @@ func buildIndex(files []fileEntry, existingDirs, searchDirs []string, start time
 			// Record non-fatal parse quirks as warnings instead of aborting the whole model set.
 			warnings++
 			continue
+		}
+		if hasSystemModels && !strings.HasPrefix(f.Path, "/opt/srlinux/models") {
+			customFileSet[f.Path] = true
 		}
 		parsedFiles++
 	}
@@ -191,6 +204,20 @@ func buildIndex(files []fileEntry, existingDirs, searchDirs []string, start time
 		runBestEffortAugments(ms)
 	}
 
+	// Identify custom NDK module names parsed outside /opt/srlinux/models.
+	customMods := make(map[string]bool)
+	if len(customFileSet) > 0 {
+		for _, mod := range uniqueMods {
+			if mod == nil {
+				continue
+			}
+			src := yang.Source(mod)
+			if src != "" && !strings.HasPrefix(src, "/opt/srlinux/models") {
+				customMods[mod.Name] = true
+			}
+		}
+	}
+
 	nodes := make(map[string]*model.SchemaNode, 4096)
 	childSets := make(map[string]map[string]bool, 1024)
 	rootChildSet := make(map[string]bool)
@@ -210,7 +237,7 @@ func buildIndex(files []fileEntry, existingDirs, searchDirs []string, start time
 		indexedModules++
 
 		// Walk top-level children of the module.
-		walkEntryChildren(entry, "", mod.Name, nodes, childSets, rootChildSet, &pendingLeaves)
+		walkEntryChildren(entry, "", mod.Name, nil, customMods, nodes, childSets, rootChildSet, &pendingLeaves)
 	}
 
 	// Finalize sorted Children slices on every container/list node.
@@ -234,13 +261,23 @@ func buildIndex(files []fileEntry, existingDirs, searchDirs []string, start time
 	sort.Strings(rootChildren)
 
 	// Post-pass: resolve semantic SR Linux reference typedefs (e.g. network-instance-subintf-name
-	// and subinterface-all) AND populate YANG identityref allowed values across all loaded modules.
-	idDerived := buildIdentityDerivationMap(ms)
+	// and subinterface-all), populate YANG identityref allowed values, and attach enum/bit/identity
+	// if-feature gates across all loaded modules.
+	idDerived, idIfFeatures := buildIdentityMaps(ms)
+	typedefEnumIfFeatures := buildTypedefEnumIfFeatureMap(ms)
 	for _, pl := range pendingLeaves {
 		if len(pl.node.Enums) == 0 && pl.yangType != nil {
 			if idVals := extractIdentityRefValues(pl.yangType, idDerived); len(idVals) > 0 {
 				pl.node.Enums = idVals
+				for _, iv := range idVals {
+					if exprs := idIfFeatures[iv]; len(exprs) > 0 {
+						addEnumIfFeatures(pl.node, iv, exprs)
+					}
+				}
 			}
+		}
+		if len(pl.node.Enums) > 0 && len(typedefEnumIfFeatures) > 0 {
+			mergeTypedefEnumIfFeatures(pl.node, pl.declaredType, pl.yangType, typedefEnumIfFeatures)
 		}
 		if pl.node.LeafRefTarget != "" {
 			continue
@@ -270,11 +307,7 @@ func buildIndex(files []fileEntry, existingDirs, searchDirs []string, start time
 		}
 	}
 
-	return &Index{
-		nodes:        nodes,
-		rootChildren: rootChildren,
-		stats:        stats,
-	}, nil
+	return newIndex(nodes, rootChildren, stats), nil
 }
 
 type pendingLeaf struct {
@@ -284,11 +317,14 @@ type pendingLeaf struct {
 }
 
 // walkEntryChildren traverses entry.Dir, transparently flattening YANG choice/case
-// nodes per RFC 7950 so instance data paths match SR Linux CLI and gNMI paths.
+// nodes per RFC 7950 so instance data paths match SR Linux CLI and gNMI paths, while
+// propagating YANG if-feature expressions down through choices, cases, containers, and lists.
 func walkEntryChildren(
 	parent *yang.Entry,
 	parentPath string,
 	fallbackMod string,
+	inheritedIfFeatures []string,
+	customMods map[string]bool,
 	nodes map[string]*model.SchemaNode,
 	childSets map[string]map[string]bool,
 	rootChildSet map[string]bool,
@@ -315,10 +351,12 @@ func walkEntryChildren(
 			continue
 		}
 
+		combinedIfFeatures := combineIfFeatures(inheritedIfFeatures, extractEntryIfFeatures(e))
+
 		// Choice and case nodes do not appear in data paths; flatten their children
-		// directly under parentPath.
+		// directly under parentPath while preserving any choice/case if-feature gates.
 		if e.IsChoice() || e.IsCase() {
-			walkEntryChildren(e, parentPath, fallbackMod, nodes, childSets, rootChildSet, pendingLeaves)
+			walkEntryChildren(e, parentPath, fallbackMod, combinedIfFeatures, customMods, nodes, childSets, rootChildSet, pendingLeaves)
 			continue
 		}
 
@@ -329,7 +367,7 @@ func walkEntryChildren(
 			nodePath = parentPath + "/" + e.Name
 		}
 
-		sn, declaredType := convertEntry(e, nodePath, fallbackMod)
+		sn, declaredType := convertEntry(e, nodePath, fallbackMod, combinedIfFeatures, customMods)
 		if sn == nil {
 			continue
 		}
@@ -361,14 +399,14 @@ func walkEntryChildren(
 		}
 
 		if len(e.Dir) > 0 {
-			walkEntryChildren(e, nodePath, sn.Module, nodes, childSets, rootChildSet, pendingLeaves)
+			walkEntryChildren(e, nodePath, sn.Module, combinedIfFeatures, customMods, nodes, childSets, rootChildSet, pendingLeaves)
 		}
 	}
 }
 
 // convertEntry converts a single goyang Entry into a model.SchemaNode plus its
 // declared YANG type name (if any).
-func convertEntry(e *yang.Entry, nodePath, fallbackMod string) (*model.SchemaNode, string) {
+func convertEntry(e *yang.Entry, nodePath, fallbackMod string, ifFeatures []string, customMods map[string]bool) (*model.SchemaNode, string) {
 	kind, ok := mapEntryKind(e)
 	if !ok {
 		return nil, ""
@@ -377,13 +415,15 @@ func convertEntry(e *yang.Entry, nodePath, fallbackMod string) (*model.SchemaNod
 	modName := resolveEntryModule(e, fallbackMod)
 
 	sn := &model.SchemaNode{
-		Path:        nodePath,
-		Name:        e.Name,
-		Module:      modName,
-		Kind:        kind,
-		Description: strings.TrimSpace(e.Description),
-		Config:      !e.ReadOnly(),
-		Mandatory:   e.Mandatory.Value(),
+		Path:         nodePath,
+		Name:         e.Name,
+		Module:       modName,
+		Kind:         kind,
+		Description:  strings.TrimSpace(e.Description),
+		Config:       !e.ReadOnly(),
+		Mandatory:    e.Mandatory.Value(),
+		IfFeatures:   ifFeatures,
+		CustomModule: customMods[modName],
 	}
 
 	// Keys for list nodes.
@@ -450,6 +490,16 @@ func mergeSchemaNode(dst, src *model.SchemaNode) {
 	}
 	if len(src.When) > 0 {
 		dst.When = appendUnique(dst.When, src.When...)
+	}
+	// If either definition is unconditional, keep the merged node unconditional.
+	if len(dst.IfFeatures) > 0 && len(src.IfFeatures) == 0 {
+		dst.IfFeatures = nil
+	}
+	for k, v := range src.EnumIfFeatures {
+		addEnumIfFeatures(dst, k, v)
+	}
+	if src.CustomModule {
+		dst.CustomModule = true
 	}
 }
 
@@ -532,6 +582,7 @@ func extractASTMetadata(e *yang.Entry, sn *model.SchemaNode) (declaredType strin
 		}
 		if n.Type != nil {
 			declaredType = strings.TrimSpace(n.Type.Name)
+			collectInlineEnumIfFeatures(n.Type, sn)
 		}
 	case *yang.LeafList:
 		addMusts(n.Must)
@@ -541,9 +592,227 @@ func extractASTMetadata(e *yang.Entry, sn *model.SchemaNode) (declaredType strin
 		}
 		if n.Type != nil {
 			declaredType = strings.TrimSpace(n.Type.Name)
+			collectInlineEnumIfFeatures(n.Type, sn)
 		}
 	}
 	return declaredType
+}
+
+// extractEntryIfFeatures extracts all YANG if-feature expressions attached directly to e
+// (including expressions propagated by goyang from uses and augment statements via e.Extra).
+func extractEntryIfFeatures(e *yang.Entry) []string {
+	if e == nil {
+		return nil
+	}
+	var out []string
+	addExpr := func(raw string) {
+		if expr := normalizeWhitespace(raw); expr != "" {
+			out = appendUnique(out, expr)
+		}
+	}
+	addVals := func(vals []*yang.Value) {
+		for _, v := range vals {
+			if v != nil {
+				addExpr(v.Name)
+			}
+		}
+	}
+
+	if extras, ok := e.Extra["if-feature"]; ok {
+		for _, item := range extras {
+			switch v := item.(type) {
+			case *yang.Value:
+				if v != nil {
+					addExpr(v.Name)
+				}
+			case string:
+				addExpr(v)
+			}
+		}
+	}
+
+	if e.Node != nil {
+		switch n := e.Node.(type) {
+		case *yang.Container:
+			addVals(n.IfFeature)
+		case *yang.List:
+			addVals(n.IfFeature)
+		case *yang.Leaf:
+			addVals(n.IfFeature)
+		case *yang.LeafList:
+			addVals(n.IfFeature)
+		case *yang.Choice:
+			addVals(n.IfFeature)
+		case *yang.Case:
+			addVals(n.IfFeature)
+		case *yang.Augment:
+			addVals(n.IfFeature)
+		}
+	}
+	return out
+}
+
+func combineIfFeatures(inherited, own []string) []string {
+	if len(inherited) == 0 && len(own) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(inherited)+len(own))
+	out = appendUnique(out, inherited...)
+	out = appendUnique(out, own...)
+	return out
+}
+
+func addEnumIfFeatures(sn *model.SchemaNode, val string, exprs []string) {
+	if sn == nil || val == "" || len(exprs) == 0 {
+		return
+	}
+	if sn.EnumIfFeatures == nil {
+		sn.EnumIfFeatures = make(map[string][]string)
+	}
+	sn.EnumIfFeatures[val] = appendUnique(sn.EnumIfFeatures[val], exprs...)
+}
+
+func collectInlineEnumIfFeatures(t *yang.Type, sn *model.SchemaNode) {
+	if t == nil || sn == nil {
+		return
+	}
+	for _, en := range t.Enum {
+		if en == nil || en.Name == "" || len(en.IfFeature) == 0 {
+			continue
+		}
+		for _, f := range en.IfFeature {
+			if f != nil {
+				if expr := normalizeWhitespace(f.Name); expr != "" {
+					addEnumIfFeatures(sn, en.Name, []string{expr})
+				}
+			}
+		}
+	}
+	for _, bt := range t.Bit {
+		if bt == nil || bt.Name == "" || len(bt.IfFeature) == 0 {
+			continue
+		}
+		for _, f := range bt.IfFeature {
+			if f != nil {
+				if expr := normalizeWhitespace(f.Name); expr != "" {
+					addEnumIfFeatures(sn, bt.Name, []string{expr})
+				}
+			}
+		}
+	}
+	for _, member := range t.Type {
+		collectInlineEnumIfFeatures(member, sn)
+	}
+}
+
+func collectTypeEnumIfFeaturesMap(t *yang.Type, out map[string][]string) {
+	if t == nil {
+		return
+	}
+	for _, en := range t.Enum {
+		if en == nil || en.Name == "" || len(en.IfFeature) == 0 {
+			continue
+		}
+		for _, f := range en.IfFeature {
+			if f != nil {
+				if expr := normalizeWhitespace(f.Name); expr != "" {
+					out[en.Name] = appendUnique(out[en.Name], expr)
+				}
+			}
+		}
+	}
+	for _, bt := range t.Bit {
+		if bt == nil || bt.Name == "" || len(bt.IfFeature) == 0 {
+			continue
+		}
+		for _, f := range bt.IfFeature {
+			if f != nil {
+				if expr := normalizeWhitespace(f.Name); expr != "" {
+					out[bt.Name] = appendUnique(out[bt.Name], expr)
+				}
+			}
+		}
+	}
+	for _, member := range t.Type {
+		collectTypeEnumIfFeaturesMap(member, out)
+	}
+}
+
+// buildTypedefEnumIfFeatureMap indexes typedef names (both "<module>:<typedef>" and bare "<typedef>")
+// to any enum/bit values within those typedefs that carry YANG if-feature gates.
+func buildTypedefEnumIfFeatureMap(ms *yang.Modules) map[string]map[string][]string {
+	if ms == nil {
+		return nil
+	}
+	out := make(map[string]map[string][]string)
+	seenMods := make(map[*yang.Module]bool)
+
+	collectFromMod := func(mod *yang.Module) {
+		if mod == nil || seenMods[mod] {
+			return
+		}
+		seenMods[mod] = true
+		for _, td := range mod.Typedefs() {
+			if td == nil || td.Name == "" || td.Type == nil {
+				continue
+			}
+			m := make(map[string][]string)
+			collectTypeEnumIfFeaturesMap(td.Type, m)
+			if len(m) == 0 {
+				continue
+			}
+			out[mod.Name+":"+td.Name] = m
+			if _, exists := out[td.Name]; !exists {
+				out[td.Name] = m
+			}
+		}
+	}
+
+	for _, mod := range ms.Modules {
+		collectFromMod(mod)
+	}
+	for _, sub := range ms.SubModules {
+		collectFromMod(sub)
+	}
+	return out
+}
+
+func mergeTypedefEnumIfFeatures(sn *model.SchemaNode, declaredType string, yt *yang.YangType, tdMap map[string]map[string][]string) {
+	if sn == nil || len(tdMap) == 0 {
+		return
+	}
+	apply := func(typeName string) {
+		typeName = strings.TrimSpace(typeName)
+		if typeName == "" {
+			return
+		}
+		m := tdMap[typeName]
+		if m == nil {
+			if idx := strings.LastIndexByte(typeName, ':'); idx >= 0 && idx < len(typeName)-1 {
+				m = tdMap[typeName[idx+1:]]
+			}
+		}
+		for ev, exprs := range m {
+			addEnumIfFeatures(sn, ev, exprs)
+		}
+	}
+
+	apply(declaredType)
+	var walkYT func(cur *yang.YangType, visited map[*yang.YangType]bool)
+	walkYT = func(cur *yang.YangType, visited map[*yang.YangType]bool) {
+		if cur == nil || visited[cur] {
+			return
+		}
+		visited[cur] = true
+		apply(cur.Name)
+		if cur.Root != nil && cur.Root != cur {
+			walkYT(cur.Root, visited)
+		}
+		for _, member := range cur.Type {
+			walkYT(member, visited)
+		}
+	}
+	walkYT(yt, make(map[*yang.YangType]bool))
 }
 
 // resolveDataTypeName produces a concise, human-readable YANG type name.
@@ -627,24 +896,27 @@ func extractEnums(t *yang.YangType) []string {
 	return out
 }
 
-// buildIdentityDerivationMap indexes all YANG identity base -> derived identity names across
-// every loaded module in ms, supporting cross-module and multi-level identity inheritance even
-// when goyang's Identity.Values is incomplete due to non-fatal warnings in unrelated modules.
-func buildIdentityDerivationMap(ms *yang.Modules) map[string][]string {
+// buildIdentityMaps indexes all YANG identity base -> derived identity names across
+// every loaded module in ms, plus each identity's effective YANG if-feature expressions
+// (including inherited base identity if-features).
+func buildIdentityMaps(ms *yang.Modules) (map[string][]string, map[string][]string) {
 	derived := make(map[string]map[string]bool)
+	bases := make(map[string]map[string]bool)
+	rawIfFeatures := make(map[string][]string)
 	if ms == nil {
-		return nil
+		return nil, nil
 	}
 	seenMods := make(map[*yang.Module]bool)
+	stripPref := func(s string) string {
+		s = strings.TrimSpace(s)
+		if idx := strings.LastIndexByte(s, ':'); idx >= 0 {
+			s = s[idx+1:]
+		}
+		return s
+	}
 	addEdge := func(baseName, childName string) {
-		baseName = strings.TrimSpace(baseName)
-		childName = strings.TrimSpace(childName)
-		if idx := strings.LastIndexByte(baseName, ':'); idx >= 0 {
-			baseName = baseName[idx+1:]
-		}
-		if idx := strings.LastIndexByte(childName, ':'); idx >= 0 {
-			childName = childName[idx+1:]
-		}
+		baseName = stripPref(baseName)
+		childName = stripPref(childName)
 		if baseName == "" || childName == "" || baseName == childName {
 			return
 		}
@@ -652,6 +924,10 @@ func buildIdentityDerivationMap(ms *yang.Modules) map[string][]string {
 			derived[baseName] = make(map[string]bool)
 		}
 		derived[baseName][childName] = true
+		if bases[childName] == nil {
+			bases[childName] = make(map[string]bool)
+		}
+		bases[childName][baseName] = true
 	}
 
 	var collectFromMod func(mod *yang.Module)
@@ -663,6 +939,16 @@ func buildIdentityDerivationMap(ms *yang.Modules) map[string][]string {
 		for _, id := range mod.Identities() {
 			if id == nil {
 				continue
+			}
+			idName := stripPref(id.Name)
+			if idName != "" && len(id.IfFeature) > 0 {
+				for _, f := range id.IfFeature {
+					if f != nil {
+						if expr := normalizeWhitespace(f.Name); expr != "" {
+							rawIfFeatures[idName] = appendUnique(rawIfFeatures[idName], expr)
+						}
+					}
+				}
 			}
 			for _, b := range id.Base {
 				if b != nil {
@@ -693,7 +979,36 @@ func buildIdentityDerivationMap(ms *yang.Modules) map[string][]string {
 		sort.Strings(list)
 		out[base] = list
 	}
-	return out
+
+	// Propagate base identity if-features down to derived identities.
+	resolvedIfFeatures := make(map[string][]string, len(rawIfFeatures))
+	var resolveID func(name string, visiting map[string]bool) []string
+	resolveID = func(name string, visiting map[string]bool) []string {
+		if cached, ok := resolvedIfFeatures[name]; ok {
+			return cached
+		}
+		if visiting[name] {
+			return nil
+		}
+		visiting[name] = true
+		var exprs []string
+		exprs = appendUnique(exprs, rawIfFeatures[name]...)
+		for b := range bases[name] {
+			exprs = appendUnique(exprs, resolveID(b, visiting)...)
+		}
+		if len(exprs) > 0 {
+			resolvedIfFeatures[name] = exprs
+		}
+		return exprs
+	}
+	for idName := range rawIfFeatures {
+		resolveID(idName, make(map[string]bool))
+	}
+	for childName := range bases {
+		resolveID(childName, make(map[string]bool))
+	}
+
+	return out, resolvedIfFeatures
 }
 
 // extractIdentityRefValues resolves all valid derived identity names for a YANG identityref

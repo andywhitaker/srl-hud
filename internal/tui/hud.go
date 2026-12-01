@@ -1591,7 +1591,11 @@ func (m *Model) buildHelpRows(w int) []hudRenderedRow {
 	}
 	if m.cfg.Schema != nil {
 		st := m.cfg.Schema.Stats()
-		addRow("YANG", fmt.Sprintf("%d nodes (%d leafrefs)", st.TotalNodes, st.LeafRefs))
+		yangVal := fmt.Sprintf("%d nodes (%d leafrefs)", st.TotalNodes, st.LeafRefs)
+		if st.EnabledFeatures > 0 {
+			yangVal = fmt.Sprintf("%d nodes (%d features)", st.TotalNodes, st.EnabledFeatures)
+		}
+		addRow("YANG", yangVal)
 	}
 
 	return rows
