@@ -144,6 +144,7 @@ func (m *Model) syncWatchTarget() tea.Cmd {
 	} else {
 		m.stopWatch()
 	}
+	m.liveDockScroll = 0
 
 	watchCtx, cancel := context.WithCancel(context.Background())
 	m.watchSeq++
@@ -222,6 +223,120 @@ func (m *Model) buildActiveLiveCardRows(w int) []hudRenderedRow {
 		return m.buildLiveNetworkInstanceCardRows(w)
 	default:
 		return nil
+	}
+}
+
+// buildActiveLiveCardBodyRows returns the live telemetry card rows WITHOUT its internal
+// header row (since the fixed bottom Live Dock renders the unified collapsible header bar).
+func (m *Model) buildActiveLiveCardBodyRows(w int) []hudRenderedRow {
+	rows := m.buildActiveLiveCardRows(w)
+	if len(rows) > 1 {
+		return rows[1:]
+	}
+	return rows
+}
+
+// liveDockTitle returns the concise card title for the bottom Live Telemetry dock header.
+func (m *Model) liveDockTitle() string {
+	switch {
+	case m.liveInterface != nil:
+		return fmt.Sprintf("LIVE INTERFACE (%s)", emptyFallback(m.liveInterface.Name, m.activeWatchTarget.InterfaceName))
+	case m.liveBGP != nil:
+		return fmt.Sprintf("LIVE BGP (%s)", emptyFallback(m.liveBGP.NetworkInstance, m.activeWatchTarget.NetworkInstance))
+	case m.liveOSPF != nil:
+		ni := emptyFallback(m.liveOSPF.NetworkInstance, m.activeWatchTarget.NetworkInstance)
+		if m.liveOSPF.InstanceFilter != "" {
+			return fmt.Sprintf("LIVE OSPF (%s/%s)", ni, m.liveOSPF.InstanceFilter)
+		}
+		return fmt.Sprintf("LIVE OSPF (%s)", ni)
+	case m.liveISIS != nil:
+		ni := emptyFallback(m.liveISIS.NetworkInstance, m.activeWatchTarget.NetworkInstance)
+		if m.liveISIS.InstanceFilter != "" {
+			return fmt.Sprintf("LIVE IS-IS (%s/%s)", ni, m.liveISIS.InstanceFilter)
+		}
+		return fmt.Sprintf("LIVE IS-IS (%s)", ni)
+	case m.liveVXLAN != nil:
+		ti := emptyFallback(m.liveVXLAN.TunnelInterface, m.activeWatchTarget.TunnelInterface)
+		if m.liveVXLAN.IndexFilter != "" {
+			return fmt.Sprintf("LIVE VXLAN (%s.%s)", ti, m.liveVXLAN.IndexFilter)
+		}
+		return fmt.Sprintf("LIVE VXLAN (%s)", ti)
+	case m.liveNI != nil:
+		return fmt.Sprintf("LIVE VRF (%s)", emptyFallback(m.liveNI.Name, m.activeWatchTarget.NetworkInstance))
+	default:
+		return "LIVE TELEMETRY"
+	}
+}
+
+// liveDockCollapsedSummary returns a crisp 1-line status summary for the collapsed bottom dock bar.
+func (m *Model) liveDockCollapsedSummary() string {
+	switch {
+	case m.liveInterface != nil:
+		st := m.liveInterface
+		oper := emptyFallback(st.OperState, "-")
+		parts := []string{fmt.Sprintf("LIVE IF (%s)", emptyFallback(st.Name, m.activeWatchTarget.InterfaceName)), oper}
+		if st.Speed != "" {
+			parts = append(parts, st.Speed)
+		}
+		parts = append(parts, fmt.Sprintf("err:%d/%d", st.InErrors, st.OutErrors))
+		return strings.Join(parts, " • ")
+
+	case m.liveBGP != nil:
+		st := m.liveBGP
+		est := 0
+		for _, nb := range st.Neighbors {
+			if strings.EqualFold(nb.SessionState, "established") {
+				est++
+			}
+		}
+		return fmt.Sprintf("LIVE BGP (%s) • %d/%d est", emptyFallback(st.NetworkInstance, m.activeWatchTarget.NetworkInstance), est, len(st.Neighbors))
+
+	case m.liveOSPF != nil:
+		st := m.liveOSPF
+		full, total := 0, 0
+		for _, inst := range st.Instances {
+			for _, nb := range inst.Neighbors {
+				total++
+				if strings.EqualFold(nb.AdjacencyState, "full") {
+					full++
+				}
+			}
+		}
+		return fmt.Sprintf("LIVE OSPF (%s) • %d inst • %d/%d full", emptyFallback(st.NetworkInstance, m.activeWatchTarget.NetworkInstance), len(st.Instances), full, total)
+
+	case m.liveISIS != nil:
+		st := m.liveISIS
+		up, total := 0, 0
+		for _, inst := range st.Instances {
+			for _, adj := range inst.Adjacencies {
+				total++
+				if strings.EqualFold(adj.State, "up") {
+					up++
+				}
+			}
+		}
+		return fmt.Sprintf("LIVE IS-IS (%s) • %d inst • %d/%d up", emptyFallback(st.NetworkInstance, m.activeWatchTarget.NetworkInstance), len(st.Instances), up, total)
+
+	case m.liveVXLAN != nil:
+		st := m.liveVXLAN
+		up := 0
+		for _, vi := range st.Interfaces {
+			if strings.EqualFold(vi.OperState, "up") {
+				up++
+			}
+		}
+		return fmt.Sprintf("LIVE VXLAN (%s) • %d/%d up", emptyFallback(st.TunnelInterface, m.activeWatchTarget.TunnelInterface), up, len(st.Interfaces))
+
+	case m.liveNI != nil:
+		st := m.liveNI
+		parts := []string{fmt.Sprintf("LIVE VRF (%s)", emptyFallback(st.Name, m.activeWatchTarget.NetworkInstance)), emptyFallback(st.OperState, "-")}
+		if len(st.Protocols) > 0 {
+			parts = append(parts, strings.Join(st.Protocols, ","))
+		}
+		return strings.Join(parts, " • ")
+
+	default:
+		return "LIVE TELEMETRY (collapsed)"
 	}
 }
 

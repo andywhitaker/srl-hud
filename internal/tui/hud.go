@@ -21,6 +21,7 @@ const (
 	hudHitCopyGNMI
 	hudHitXRayBack
 	hudHitToggleShowAll
+	hudHitToggleLiveDock
 )
 
 // hudHit records a clickable row in the rendered right HUD content.
@@ -62,6 +63,7 @@ func (m *Model) renderHUD(width, height int) []string {
 
 	// Single-canvas overlays: F1 Help, F6 Search, and 2:X-Ray Inspector.
 	if m.helpOpen || m.search.open || m.activeTab == HUDTabXRay {
+		m.liveDockStartY = 0
 		var contentRows []hudRenderedRow
 		switch {
 		case m.helpOpen:
@@ -98,72 +100,177 @@ func (m *Model) renderHUD(width, height int) []string {
 		return lines
 	}
 
-	// 1:Context — Fixed Two-Zone Calm Layout:
-	//   Top Zone:    Pinned Context Anchor (committed path, mode badge, & persistent Live Telemetry Card).
-	//   Bottom Zone: Adaptive Scrollable Drawer (CHILDREN when idle, unified INPUT ASSIST when typing).
-	topRows := m.buildContextTopZoneRows(innerW)
-	bottomRows := m.buildContextBottomZoneRows(innerW)
+	// 1:Context — Zero-Shift Fixed-Geometry Layout:
+	//   Rows 2..3:               Fixed 2-row Context Header (single-line path + mode badge)
+	//   Row  4:                  Separator rule (accent ━ during Input Assist, subtle ─ when idle)
+	//   Rows 5..dockSepRow-1:    Main Scrollable Area (CHILDREN or INPUT ASSIST — ALWAYS starts at row 5!)
+	//   Rows dockSepRow..H-1:    Fixed-Height Collapsible Bottom Live Telemetry Dock (F8 / 'l' / click)
+	headerRows := m.buildContextHeaderRows(innerW)
+	mainRows := m.buildContextBottomZoneRows(innerW)
 
-	if len(bottomRows) == 0 {
-		scroll := clampScrollOffset(m.contextScroll, len(topRows), contentH)
-		m.contextScroll = scroll
-		m.blitScrollableRows(lines, 2, contentH, width, innerW, topRows, scroll, false)
+	// Render fixed 2-row Context Header at rows 2..3.
+	hdrH := min(len(headerRows), max(0, contentH))
+	for i := 0; i < hdrH && 2+i < height; i++ {
+		lines[2+i] = fitStyledLine(" "+headerRows[i].text, width)
+		m.hudHits[2+i] = headerRows[i].hit
+	}
+
+	mainSepRow := 2 + hdrH
+	if mainSepRow >= height {
+		m.liveDockStartY = 0
 		return lines
 	}
-
-	// Budget Top Zone height so the Bottom Zone always has generous room and stays anchored.
-	maxTopH := max(3, contentH*48/100)
-	if contentH-maxTopH-1 < 5 && contentH > 8 {
-		maxTopH = contentH - 6
-	}
-	topH := min(len(topRows), maxTopH)
-	if topH < 1 {
-		topH = 1
-	}
-
-	// Blit Top Zone (non-scrolling spatial anchor).
-	for i := 0; i < topH && 2+i < height; i++ {
-		lines[2+i] = fitStyledLine(" "+topRows[i].text, width)
-		m.hudHits[2+i] = topRows[i].hit
-	}
-
-	sepRow := 2 + topH
-	if sepRow >= height {
-		return lines
-	}
-
-	// Zone separator: crisp accent line when Input Assist drawer is active, subtle rule for CHILDREN.
 	if m.resolved.ViewKind != HUDViewOverview {
-		lines[sepRow] = m.styles.zoneSeparator.Render(strings.Repeat("━", width))
+		lines[mainSepRow] = m.styles.zoneSeparator.Render(strings.Repeat("━", width))
 	} else {
-		lines[sepRow] = m.styles.subtleRule.Render(strings.Repeat("─", width))
+		lines[mainSepRow] = m.styles.subtleRule.Render(strings.Repeat("─", width))
 	}
 
-	bottomStart := sepRow + 1
-	bottomH := height - bottomStart
-	if bottomH <= 0 {
+	mainStart := mainSepRow + 1
+	availBelowHeader := height - mainStart
+	if availBelowHeader <= 0 {
+		m.liveDockStartY = 0
 		return lines
 	}
 
-	// Keep selected candidate/child row scrolled into view inside the Bottom Zone.
-	scroll := m.contextScroll
-	if m.focus == FocusHUD {
-		for rowIdx, r := range bottomRows {
-			if r.hit.kind != hudHitNone && r.hit.index == m.selectedIdx {
-				if rowIdx < scroll {
-					scroll = rowIdx
-				} else if rowIdx >= scroll+bottomH {
-					scroll = rowIdx - bottomH + 1
-				}
-				break
+	// Compute fixed bottom Live Telemetry Dock height (NEVER varies based on which card is active!).
+	dockTotalH := 0
+	if availBelowHeader >= 6 {
+		if m.liveDockOpen {
+			// Fixed expanded height (~32% of content area, clamped to 7..11 rows) so CHILDREN/ASSIST never shift.
+			dockTotalH = min(11, max(7, contentH*32/100))
+			if availBelowHeader-dockTotalH < 4 {
+				dockTotalH = max(2, availBelowHeader-4)
 			}
+		} else {
+			// Collapsed: 1 separator + 1 single-line live summary bar.
+			dockTotalH = 2
 		}
 	}
-	scroll = clampScrollOffset(scroll, len(bottomRows), bottomH)
-	m.contextScroll = scroll
 
-	m.blitScrollableRows(lines, bottomStart, bottomH, width, innerW, bottomRows, scroll, true)
+	mainH := availBelowHeader - dockTotalH
+	if mainH > 0 {
+		scroll := m.contextScroll
+		if m.focus == FocusHUD {
+			for rowIdx, r := range mainRows {
+				if r.hit.kind != hudHitNone && r.hit.index == m.selectedIdx {
+					if rowIdx < scroll {
+						scroll = rowIdx
+					} else if rowIdx >= scroll+mainH {
+						scroll = rowIdx - mainH + 1
+					}
+					break
+				}
+			}
+		}
+		scroll = clampScrollOffset(scroll, len(mainRows), mainH)
+		m.contextScroll = scroll
+		m.blitScrollableRows(lines, mainStart, mainH, width, innerW, mainRows, scroll, true)
+	}
+
+	// Render Bottom Fixed-Height Live Telemetry Dock.
+	if dockTotalH >= 2 {
+		dockSepRow := mainStart + mainH
+		m.liveDockStartY = dockSepRow
+		m.renderLiveDock(lines, dockSepRow, dockTotalH, width, innerW)
+	} else {
+		m.liveDockStartY = 0
+	}
+
 	return lines
+}
+
+// renderLiveDock draws the fixed-height, collapsible Live Telemetry Dock at the bottom of 1:Context.
+// When expanded it always occupies the exact same vertical height (zero layout shift);
+// when collapsed it condenses into a single 1-line live health summary bar.
+func (m *Model) renderLiveDock(lines []string, startRow, totalH, width, innerW int) {
+	if startRow >= len(lines) || totalH < 2 {
+		return
+	}
+
+	// Row 0 of dock: separator rule.
+	if m.hasLiveCard() {
+		lines[startRow] = m.styles.zoneSeparator.Render(strings.Repeat("━", width))
+	} else {
+		lines[startRow] = m.styles.subtleRule.Render(strings.Repeat("─", width))
+	}
+
+	hdrRow := startRow + 1
+	if hdrRow >= len(lines) {
+		return
+	}
+	toggleHit := hudHit{kind: hudHitToggleLiveDock}
+
+	if !m.liveDockOpen || totalH == 2 {
+		// Collapsed 1-line live summary bar.
+		summary := "▸ " + m.liveDockCollapsedSummary()
+		var rightPlain string
+		var rightStyled string
+		if m.hasLiveCard() {
+			badgePlain, badgeStyle := m.liveCardBadge()
+			rightPlain = badgePlain + " [F8]"
+			rightStyled = badgeStyle.Render(badgePlain) + " " + m.styles.muted.Render("[F8]")
+		} else {
+			rightPlain = "[l/F8]"
+			rightStyled = m.styles.muted.Render(rightPlain)
+		}
+		leftAvail := max(8, innerW-len(rightPlain)-1)
+		leftStyle := m.styles.muted
+		if m.hasLiveCard() {
+			leftStyle = m.styles.sectionTitle
+		}
+		left := leftStyle.Render(truncatePlain(summary, leftAvail))
+		gap := max(1, innerW-lipgloss.Width(left)-lipgloss.Width(rightStyled))
+		lines[hdrRow] = fitStyledLine(" "+left+strings.Repeat(" ", gap)+rightStyled, width)
+		m.hudHits[hdrRow] = toggleHit
+		return
+	}
+
+	// Expanded dock header bar: ▼ LIVE <CARD> ... ● LIVE [F8]
+	titlePlain := "▼ " + m.liveDockTitle()
+	var rightPlain string
+	var rightStyled string
+	if m.hasLiveCard() {
+		badgePlain, badgeStyle := m.liveCardBadge()
+		rightPlain = badgePlain + " [F8]"
+		rightStyled = badgeStyle.Render(badgePlain) + " " + m.styles.muted.Render("[F8]")
+	} else {
+		rightPlain = "[l/F8]"
+		rightStyled = m.styles.muted.Render(rightPlain)
+	}
+	leftAvail := max(8, innerW-len(rightPlain)-1)
+	leftStyle := m.styles.muted
+	if m.hasLiveCard() {
+		leftStyle = m.styles.sectionTitle
+	}
+	left := leftStyle.Render(truncatePlain(titlePlain, leftAvail))
+	gap := max(1, innerW-lipgloss.Width(left)-lipgloss.Width(rightStyled))
+	lines[hdrRow] = fitStyledLine(" "+left+strings.Repeat(" ", gap)+rightStyled, width)
+	m.hudHits[hdrRow] = toggleHit
+
+	bodyStart := hdrRow + 1
+	bodyH := totalH - 2
+	if bodyH <= 0 || bodyStart >= len(lines) {
+		return
+	}
+
+	var dockRows []hudRenderedRow
+	if m.hasLiveCard() {
+		dockRows = m.buildActiveLiveCardBodyRows(innerW)
+	} else if !m.dataConnected() {
+		dockRows = []hudRenderedRow{
+			{text: m.styles.muted.Render(truncatePlain("Connect gNMI (F4) for realtime telemetry.", innerW))},
+		}
+	} else {
+		dockRows = []hudRenderedRow{
+			{text: m.styles.muted.Render(truncatePlain("No live telemetry card for this path.", innerW))},
+			{text: m.styles.muted.Render(truncatePlain("Enter interface, VRF, BGP, OSPF, IS-IS, or VXLAN.", innerW))},
+		}
+	}
+
+	scroll := clampScrollOffset(m.liveDockScroll, len(dockRows), bodyH)
+	m.liveDockScroll = scroll
+	m.blitScrollableRows(lines, bodyStart, bodyH, width, innerW, dockRows, scroll, true)
 }
 
 func clampScrollOffset(scroll, total, viewport int) int {
@@ -315,19 +422,10 @@ func (m *Model) renderHUDHeader(width int) string {
 	return fitStyledLine(left+fill+right, width)
 }
 
-// buildContextTopZoneRows renders the fixed Top Zone spatial anchor for 1:Context:
-//   - Anchored path (committed prompt path during assist, or active path when idle)
-//   - Datastore mode badge + compact node badges
-//   - Persistent realtime Live Telemetry Card (never vanishes while typing a sub-command!)
-//   - Compact 2-line YANG description when no live card is active and idle at prompt
-func (m *Model) buildContextTopZoneRows(w int) []hudRenderedRow {
-	var rows []hudRenderedRow
-	add := func(text string, hit hudHit) {
-		rows = append(rows, hudRenderedRow{text: text, hit: hit})
-	}
-
-	// Anchor path: keep showing where you ARE (committed prompt) when typing an argument,
-	// or the active schema/gNMI path when navigating.
+// buildContextHeaderRows renders the fixed 2-row top Context Header for 1:Context:
+//   Row 0: Single-line left-truncated path (NEVER wraps, keeping Row 5 locked in place!)
+//   Row 1: Datastore mode badge (+ PINNED pill when frozen, or compact RW/RO kind hint)
+func (m *Model) buildContextHeaderRows(w int) []hudRenderedRow {
 	anchorPath := m.resolved.GNMIPath
 	if m.resolved.ViewKind != HUDViewOverview && m.resolved.PromptGNMIPath != "" && m.resolved.PromptGNMIPath != "/" {
 		anchorPath = m.resolved.PromptGNMIPath
@@ -338,58 +436,24 @@ func (m *Model) buildContextTopZoneRows(w int) []hudRenderedRow {
 	if anchorPath == "" {
 		anchorPath = "/"
 	}
-	wrappedPath := wrapText(anchorPath, w)
-	if len(wrappedPath) > 2 {
-		wrappedPath = wrappedPath[:2]
-		wrappedPath[1] = truncatePlain(wrappedPath[1], max(4, w-1)) + "…"
-	}
-	for _, wl := range wrappedPath {
-		add(m.styles.pathText.Render(wl), hudHit{})
-	}
+	row0 := m.styles.pathText.Render(truncatePathLeft(anchorPath, w))
 
-	// Compact mode badge (+ pinned notice if frozen).
 	modeLine := m.formatDatastoreModeBanner(w)
 	if m.hudPinned {
-		pinNote := formatBadge(m.styles.badgeWarn, "PINNED") + " " + m.styles.muted.Render("F7/p to unpin")
 		if modeLine == "" {
-			modeLine = pinNote
+			modeLine = formatBadge(m.styles.badgeWarn, "PINNED") + " " + m.styles.muted.Render("F7/p to unpin")
 		} else {
 			modeLine = formatBadge(m.styles.badgeWarn, "PINNED") + " " + modeLine
 		}
 	}
-	if modeLine != "" {
-		add(modeLine, hudHit{})
+	if modeLine == "" {
+		modeLine = m.styles.muted.Render(truncatePlain("Navigate CLI or click output to X-Ray.", w))
 	}
 
-	// Persistent realtime Live Telemetry Card (Interface, BGP, OSPF, IS-IS, VXLAN, or VRF).
-	if m.hasLiveCard() {
-		add(m.styles.subtleRule.Render(strings.Repeat("─", w)), hudHit{})
-		rows = append(rows, m.buildActiveLiveCardRows(w)...)
-		return rows
+	return []hudRenderedRow{
+		{text: row0},
+		{text: modeLine},
 	}
-
-	// When no live card is active and we are idle at the prompt, show compact node badges + 2-line description.
-	if m.resolved.ViewKind == HUDViewOverview {
-		if m.resolved.Node != nil {
-			if badges := m.formatNodeBadges(m.resolved.Node); badges != "" {
-				add(badges, hudHit{})
-			}
-			if desc := strings.TrimSpace(m.resolved.Node.Description); desc != "" {
-				descLines := wrapText(desc, w)
-				if len(descLines) > 2 {
-					descLines = descLines[:2]
-					descLines[1] = truncatePlain(descLines[1], max(4, w-1)) + "…"
-				}
-				for _, wl := range descLines {
-					add(m.styles.body.Render(wl), hudHit{})
-				}
-			}
-		} else {
-			add(m.styles.muted.Render(truncatePlain("Navigate CLI or click any output line to X-Ray.", w)), hudHit{})
-		}
-	}
-
-	return rows
 }
 
 // buildContextBottomZoneRows renders the adaptive Bottom Zone drawer for 1:Context:
@@ -1460,6 +1524,7 @@ func (m *Model) buildHelpRows(w int) []hudRenderedRow {
 	addRow("F5", "Force refresh live data")
 	addRow("F6", "Fuzzy YANG schema search")
 	addRow("F7", "Pin / unpin right HUD")
+	addRow("F8 / Alt+l", "Toggle Live Telemetry dock")
 	addRow("Alt+1..9", "Quick-insert assist choice")
 	addRow("Alt+- / =", "Narrow / widen HUD pane")
 	addRow("Alt+a", "Toggle RO state children")
@@ -1473,6 +1538,7 @@ func (m *Model) buildHelpRows(w int) []hudRenderedRow {
 	addRow("i", "Type X-Ray node into CLI")
 	addRow("c", "Copy gNMI path (OSC 52)")
 	addRow("p", "Pin / unpin right HUD")
+	addRow("l", "Expand / collapse Live dock")
 	addRow("a", "Show / hide RO children")
 	addRow("Backspace", "X-Ray back history")
 	addRow("/", "Open YANG schema search")

@@ -1453,11 +1453,11 @@ func TestRealtimeWatchInterfaceAndBGPLifecycle(t *testing.T) {
 			t.Errorf("LIVE INTERFACE view missing %q:\n%s", want, view)
 		}
 	}
-	// Verify live card appears ABOVE CHILDREN.
+	// Verify live card appears in the fixed bottom dock BELOW CHILDREN (so CHILDREN never shifts vertically).
 	liveIdx := strings.Index(view, "LIVE INTERFACE (ethernet-1/1)")
 	childrenIdx := strings.Index(view, "CHILDREN")
-	if childrenIdx >= 0 && liveIdx > childrenIdx {
-		t.Errorf("expected LIVE INTERFACE card above CHILDREN (liveIdx=%d, childrenIdx=%d)", liveIdx, childrenIdx)
+	if childrenIdx >= 0 && liveIdx < childrenIdx {
+		t.Errorf("expected LIVE INTERFACE card in bottom dock below CHILDREN (liveIdx=%d, childrenIdx=%d)", liveIdx, childrenIdx)
 	}
 
 	// 2. Switch to BGP context -> previous interface watch ctx MUST be canceled immediately, and WatchBGP("default") starts.
@@ -2646,5 +2646,119 @@ func TestListKeyAndLeafRefClassificationNoCompositeMismatch(t *testing.T) {
 	}
 	if res.ViewKind != HUDViewGenericLeafRef {
 		t.Fatalf("expected ViewKind=HUDViewGenericLeafRef, got %v", res.ViewKind)
+	}
+}
+
+func TestFixedBottomLiveDockZeroVerticalShiftAndToggle(t *testing.T) {
+	dp := newMockDataProvider()
+	dp.watchFn = func(ctx context.Context, target model.WatchTarget) (<-chan model.LiveUpdate, error) {
+		ch := make(chan model.LiveUpdate, 1)
+		switch target.Kind {
+		case model.WatchInterface:
+			ch <- model.LiveUpdate{
+				Target: target,
+				Synced: true,
+				Interface: &model.LiveInterfaceState{
+					Name:       target.InterfaceName,
+					AdminState: "enable",
+					OperState:  "up",
+					Speed:      "100G",
+				},
+			}
+		case model.WatchBGP:
+			ch <- model.LiveUpdate{
+				Target: target,
+				Synced: true,
+				BGP: &model.LiveBGPState{
+					NetworkInstance:  target.NetworkInstance,
+					AutonomousSystem: 65001,
+					RouterID:         "10.0.0.1",
+					Neighbors: []model.LiveBGPNeighbor{
+						{PeerAddress: "10.0.0.11", PeerAS: 65000, SessionState: "established"},
+					},
+				},
+			}
+		}
+		close(ch)
+		return ch, nil
+	}
+
+	m, err := NewModel(Config{
+		Schema:         newMockSchema(),
+		Data:           dp,
+		InitialHUDOpen: true,
+		ColorMode:      "none",
+	})
+	if err != nil {
+		t.Fatalf("NewModel: %v", err)
+	}
+	m.Update(tea.WindowSizeMsg{Width: 140, Height: 40})
+
+	findRow := func(view, needle string) int {
+		for idx, ln := range strings.Split(view, "\n") {
+			if strings.Contains(ln, needle) {
+				return idx
+			}
+		}
+		return -1
+	}
+
+	// 1. Root '/' (no live card): CHILDREN starts at row 5, Live Dock sits at fixed bottom row.
+	m.FeedVTOutput([]byte("--{ running }--[ ]--\r\nA:root@leaf1# "))
+	runCmd(m, m.EvaluateContextNow())
+	rootView := parser.StripANSI(m.View())
+	rootChildrenRow := findRow(rootView, "CHILDREN")
+	rootDockY := m.liveDockStartY
+	if rootChildrenRow != 5 {
+		t.Fatalf("expected CHILDREN at fixed row 5 on root, got row %d:\n%s", rootChildrenRow, rootView)
+	}
+	if rootDockY <= rootChildrenRow {
+		t.Fatalf("expected bottom Live Dock below CHILDREN (dockY=%d, childrenRow=%d)", rootDockY, rootChildrenRow)
+	}
+
+	// 2. Interface with LIVE INTERFACE card: CHILDREN STILL starts at row 5 and Live Dock at EXACT same Y!
+	m.FeedVTOutput([]byte("\x1b[2J\x1b[H--{ running }--[ interface ethernet-1/1 ]--\r\nA:root@leaf1# "))
+	runCmd(m, m.EvaluateContextNow())
+	ifView := parser.StripANSI(m.View())
+	if got := findRow(ifView, "CHILDREN"); got != rootChildrenRow {
+		t.Fatalf("vertical shift detected! CHILDREN moved from row %d to row %d:\n%s", rootChildrenRow, got, ifView)
+	}
+	if m.liveDockStartY != rootDockY {
+		t.Fatalf("Live Dock resized! dockY moved from %d to %d", rootDockY, m.liveDockStartY)
+	}
+
+	// 3. BGP with `import-policy ` assist: ROUTING POLICIES starts at EXACT same row 5, Live Dock at EXACT same Y!
+	m.FeedVTOutput([]byte("\x1b[2J\x1b[H--{ candidate shared default }--[ network-instance default protocols bgp ]--\r\nA:root@leaf1# import-policy "))
+	runCmd(m, m.EvaluateContextNow())
+	bgpView := parser.StripANSI(m.View())
+	if got := findRow(bgpView, "ROUTING POLICIES"); got != rootChildrenRow {
+		t.Fatalf("vertical shift detected! ROUTING POLICIES moved from row %d to row %d:\n%s", rootChildrenRow, got, bgpView)
+	}
+	if m.liveDockStartY != rootDockY {
+		t.Fatalf("Live Dock resized during assist! dockY moved from %d to %d", rootDockY, m.liveDockStartY)
+	}
+	if !strings.Contains(bgpView, "▼ LIVE BGP (default)") {
+		t.Errorf("expected expanded bottom dock header '▼ LIVE BGP (default)', got:\n%s", bgpView)
+	}
+
+	// 4. Press F8 -> collapses Live Dock to 1-line summary bar (`▸ LIVE BGP (default) • 1/1 est`).
+	m.Update(tea.KeyMsg{Type: tea.KeyF8})
+	if m.LiveDockOpen() {
+		t.Fatalf("expected F8 to collapse Live Dock")
+	}
+	collapsedView := parser.StripANSI(m.View())
+	if !strings.Contains(collapsedView, "▸ LIVE BGP (default) • 1/1 est") {
+		t.Errorf("expected collapsed 1-line summary strip, got:\n%s", collapsedView)
+	}
+	if m.liveDockStartY <= rootDockY {
+		t.Errorf("expected collapsed dock to move down and reclaim vertical space (collapsedY=%d, expandedY=%d)", m.liveDockStartY, rootDockY)
+	}
+
+	// 5. Click the collapsed dock bar -> re-expands Live Dock cleanly!
+	clickX := m.Layout().LeftW + 4
+	clickY := m.liveDockStartY + 1
+	m.Update(tea.MouseMsg{X: clickX, Y: clickY, Button: tea.MouseButtonLeft, Action: tea.MouseActionPress})
+	if !m.LiveDockOpen() {
+		t.Fatalf("expected clicking collapsed Live Dock bar to re-expand it")
 	}
 }

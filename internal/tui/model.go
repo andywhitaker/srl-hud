@@ -114,6 +114,12 @@ type Model struct {
 	// hudPinned freezes the right HUD context/assist panel while the user navigates elsewhere.
 	hudPinned bool
 
+	// liveDockOpen controls whether the fixed-height bottom Live Telemetry dock is expanded
+	// (true) or collapsed to a 1-line live summary strip (false). Toggle with F8 / 'l' / click.
+	liveDockOpen   bool
+	liveDockScroll int
+	liveDockStartY int
+
 	// helpOpen toggles the in-HUD F1 quick-reference shortcut overlay.
 	helpOpen   bool
 	helpScroll int
@@ -182,6 +188,7 @@ func NewModel(cfg Config) (*Model, error) {
 		width:             initW,
 		height:            initH,
 		hudOpen:           cfg.InitialHUDOpen,
+		liveDockOpen:      true,
 		focus:             FocusCLI,
 		activeTab:         HUDTabContext,
 		mouseEnabled:      true,
@@ -587,6 +594,10 @@ func (m *Model) handleKeyMsg(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 
 	case tea.KeyF7:
 		return m, m.toggleHUDPin()
+
+	case tea.KeyF8:
+		m.toggleLiveDock()
+		return m, nil
 	}
 
 	// Terminal-safe HUD width resize hotkeys:
@@ -596,6 +607,10 @@ func (m *Model) handleKeyMsg(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	// Alt+1 .. Alt+9 quick insert candidates directly into PTY stdin even while CLI is focused!
 	if msg.Alt && msg.Type == tea.KeyRunes && len(msg.Runes) == 1 {
 		r := msg.Runes[0]
+		if (r == 'l' || r == 'L') && m.hudOpen && m.layout.ShowHUD {
+			m.toggleLiveDock()
+			return m, nil
+		}
 		if (r == 'a' || r == 'A') && m.hudOpen && m.layout.ShowHUD {
 			m.showAllSchemaNodes = !m.showAllSchemaNodes
 			m.selectedIdx = 0
@@ -690,6 +705,9 @@ func (m *Model) handleHUDKeyMsg(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 				return m, nil
 			case 'p':
 				return m, m.toggleHUDPin()
+			case 'l':
+				m.toggleLiveDock()
+				return m, nil
 			case 'i':
 				if m.activeTab == HUDTabXRay && m.xrayNode != nil && m.xrayNode.Name != "" {
 					m.injectIntoPTY(m.xrayNode.Name + " ")
@@ -793,6 +811,14 @@ func (m *Model) handleMouseMsg(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 			delta = 3
 		}
 		if lay.ShowHUD && msg.X > lay.LeftW && msg.Y < lay.BodyH {
+			if m.activeTab == HUDTabContext && !m.search.open && !m.helpOpen &&
+				m.liveDockOpen && m.liveDockStartY > 0 && msg.Y >= m.liveDockStartY {
+				m.liveDockScroll += delta
+				if m.liveDockScroll < 0 {
+					m.liveDockScroll = 0
+				}
+				return m, nil
+			}
 			m.scrollHUD(delta)
 			return m, nil
 		}
@@ -926,6 +952,10 @@ func (m *Model) handleMouseMsg(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 			case hudHitToggleShowAll:
 				m.showAllSchemaNodes = !m.showAllSchemaNodes
 				m.selectedIdx = 0
+				return m, nil
+
+			case hudHitToggleLiveDock:
+				m.toggleLiveDock()
 				return m, nil
 			}
 		}
@@ -1300,6 +1330,16 @@ func (m *Model) toggleHUDPin() tea.Cmd {
 		return m.EvaluateContextNow()
 	}
 	return nil
+}
+
+// toggleLiveDock expands or collapses the fixed-height bottom Live Telemetry dock.
+func (m *Model) toggleLiveDock() {
+	if !m.hudOpen {
+		m.hudOpen = true
+		m.applyLayoutResize()
+	}
+	m.liveDockOpen = !m.liveDockOpen
+	m.liveDockScroll = 0
 }
 
 // chooseDebounceDelay selects a snappy delay when a prompt change or completed keyword
@@ -1763,6 +1803,9 @@ func (m *Model) HUDOpen() bool { return m.hudOpen }
 
 // HUDPinned reports whether the right HUD panel is currently frozen/pinned.
 func (m *Model) HUDPinned() bool { return m.hudPinned }
+
+// LiveDockOpen reports whether the bottom Live Telemetry dock is expanded.
+func (m *Model) LiveDockOpen() bool { return m.liveDockOpen }
 
 // HelpOpen reports whether the F1 quick help overlay is currently open.
 func (m *Model) HelpOpen() bool { return m.helpOpen }
