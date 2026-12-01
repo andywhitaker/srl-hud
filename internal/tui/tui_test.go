@@ -2604,3 +2604,47 @@ func TestCalmUXTwoZonePinHelpLiveChildXRay(t *testing.T) {
 		t.Fatalf("expected Esc while HUD focused to return focus to CLI")
 	}
 }
+
+func TestListKeyAndLeafRefClassificationNoCompositeMismatch(t *testing.T) {
+	// Subinterface list key lookup (/interface/subinterface/index) -> generic list key lookup ("0"), NOT subinterface binding view ("ethernet-1/1.0").
+	if got := classifyLeafRefView("/interface/subinterface/index", true); got != HUDViewGenericLeafRef {
+		t.Fatalf("classifyLeafRefView(/interface/subinterface/index, true) = %v, want HUDViewGenericLeafRef", got)
+	}
+	// Base physical interface leafref (/interface/name) -> generic leafref ("ethernet-1/1"), NOT subinterface binding view ("ethernet-1/1.0").
+	if got := classifyLeafRefView("/interface/name", false); got != HUDViewGenericLeafRef {
+		t.Fatalf("classifyLeafRefView(/interface/name, false) = %v, want HUDViewGenericLeafRef", got)
+	}
+	// Nested policy statement list key (/routing-policy/policy/statement/name) -> generic list key lookup, NOT routing policies picker!
+	if got := classifyLeafRefView("/routing-policy/policy/statement/name", true); got != HUDViewGenericLeafRef {
+		t.Fatalf("classifyLeafRefView(/routing-policy/policy/statement/name, true) = %v, want HUDViewGenericLeafRef", got)
+	}
+	// True subinterface binding leafref (/interface/subinterface/name) -> HUDViewInterfaceLeafRef.
+	if got := classifyLeafRefView("/interface/subinterface/name", false); got != HUDViewInterfaceLeafRef {
+		t.Fatalf("classifyLeafRefView(/interface/subinterface/name, false) = %v, want HUDViewInterfaceLeafRef", got)
+	}
+	// True routing policy leafref (/routing-policy/policy/name) -> HUDViewPolicyLeafRef.
+	if got := classifyLeafRefView("/routing-policy/policy/name", false); got != HUDViewPolicyLeafRef {
+		t.Fatalf("classifyLeafRefView(/routing-policy/policy/name, false) = %v, want HUDViewPolicyLeafRef", got)
+	}
+
+	// End-to-end context resolution: under `interface ethernet-1/1`, typing `subinterface `
+	// resolves to target `/interface/subinterface/index` with ScopeKeys={"interface":"ethernet-1/1"}.
+	sc := newMockSchema()
+	cliCtx := model.CLIContext{
+		Datastore:     model.DatastoreCandidate,
+		PromptPath:    []string{"interface", "ethernet-1/1"},
+		ActivePath:    []string{"interface", "ethernet-1/1", "subinterface"},
+		Tokens:        []string{"subinterface"},
+		TrailingSpace: true,
+	}
+	res := resolveActiveContext(cliCtx, sc)
+	if res.LeafRefTarget != "/interface/subinterface/index" || !res.IsListKeyLookup {
+		t.Fatalf("expected LeafRefTarget=/interface/subinterface/index IsListKeyLookup=true, got %+v", res)
+	}
+	if res.ScopeKeys["interface"] != "ethernet-1/1" {
+		t.Fatalf("expected ScopeKeys[interface]=ethernet-1/1, got %+v", res.ScopeKeys)
+	}
+	if res.ViewKind != HUDViewGenericLeafRef {
+		t.Fatalf("expected ViewKind=HUDViewGenericLeafRef, got %v", res.ViewKind)
+	}
+}

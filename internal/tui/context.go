@@ -467,9 +467,7 @@ func classifyLeafRefView(targetPath string, isListKeyLookup bool) HUDViewKind {
 	}
 	norm := model.NormalizePath(targetPath)
 	switch {
-	case norm == "/interface/subinterface/name":
-		return HUDViewInterfaceLeafRef
-	case isInterfaceLeafRef(norm) && !isListKeyLookup:
+	case norm == "/interface/subinterface/name" && !isListKeyLookup:
 		return HUDViewInterfaceLeafRef
 	case isPolicyLeafRef(norm):
 		return HUDViewPolicyLeafRef
@@ -480,23 +478,19 @@ func classifyLeafRefView(targetPath string, isListKeyLookup bool) HUDViewKind {
 
 func isInterfaceLeafRef(targetPath string) bool {
 	p := model.NormalizePath(targetPath)
-	return p == "/interface/subinterface/name" ||
-		p == "/interface/name" ||
-		(strings.HasPrefix(p, "/interface/") && strings.HasSuffix(p, "/name"))
+	return p == "/interface/subinterface/name"
 }
 
 func isPolicyLeafRef(targetPath string) bool {
 	p := model.NormalizePath(targetPath)
 	return p == "/routing-policy/policy/name" ||
-		p == "/routing-policy/policy" ||
-		strings.Contains(p, "/routing-policy/policy/")
+		p == "/routing-policy/policy"
 }
 
 func isPrefixSetLeafRef(targetPath string) bool {
 	p := model.NormalizePath(targetPath)
 	return p == "/routing-policy/prefix-set/name" ||
-		p == "/routing-policy/prefix-set" ||
-		strings.Contains(p, "/routing-policy/prefix-set/")
+		p == "/routing-policy/prefix-set"
 }
 
 func lastPathSegment(schemaPath string) string {

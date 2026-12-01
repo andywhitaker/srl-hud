@@ -347,8 +347,10 @@ func (p *GNMIProvider) QueryLeafRefTargetsScoped(ctx context.Context, targetPath
 	)
 
 	switch norm {
-	case "/interface/subinterface/name", "/interface/subinterface/index":
-		candidates, err = p.leafRefSubinterfaces(ctx, scopeKeys)
+	case "/interface/subinterface/name":
+		candidates, err = p.leafRefSubinterfaces(ctx, scopeKeys, false)
+	case "/interface/subinterface/index":
+		candidates, err = p.leafRefSubinterfaces(ctx, scopeKeys, true)
 	case "/interface/name":
 		candidates, err = p.leafRefInterfaces(ctx)
 	case "/routing-policy/policy/name":
@@ -392,7 +394,7 @@ func leafRefCacheKey(norm string, scopeKeys map[string]string) string {
 	return b.String()
 }
 
-func (p *GNMIProvider) leafRefSubinterfaces(ctx context.Context, scopeKeys map[string]string) ([]model.LeafRefCandidate, error) {
+func (p *GNMIProvider) leafRefSubinterfaces(ctx context.Context, scopeKeys map[string]string, indexOnly bool) ([]model.LeafRefCandidate, error) {
 	ifaces, err := p.ListInterfaces(ctx)
 	if err != nil {
 		return nil, err
@@ -475,8 +477,12 @@ func (p *GNMIProvider) leafRefSubinterfaces(ctx context.Context, scopeKeys map[s
 				preview = append(preview, "network-instance "+sub.NetworkInstance)
 			}
 
+			candVal := sub.Name
+			if indexOnly {
+				candVal = strconv.FormatUint(uint64(sub.Index), 10)
+			}
 			out = append(out, model.LeafRefCandidate{
-				Value:        sub.Name,
+				Value:        candVal,
 				Summary:      strings.Join(summaryParts, " — "),
 				Detail:       strings.Join(detailParts, " "),
 				Tag:          tag,
@@ -720,11 +726,13 @@ func (p *GNMIProvider) leafRefGeneric(ctx context.Context, normTargetPath string
 	gnmiParentPath := buildScopedParentPath(parentPathStr, scopeKeys)
 	boundScope := extractBoundAncestors(gnmiParentPath)
 
+	usedAll := false
 	resp, err := p.gnmiGet(ctx, []*gnmi.Path{gnmiParentPath}, gnmi.GetRequest_CONFIG)
 	if err != nil {
 		if isAuthError(err) {
 			return nil, err
 		}
+		usedAll = true
 		resp, err = p.gnmiGet(ctx, []*gnmi.Path{gnmiParentPath}, gnmi.GetRequest_ALL)
 		if err != nil {
 			// Return empty slice on NotFound instead of hard error (and never widen a
@@ -821,34 +829,48 @@ func (p *GNMIProvider) leafRefGeneric(ctx context.Context, normTargetPath string
 		out = append(out, cand)
 	}
 
-	for _, notif := range resp.GetNotification() {
-		prefixElems := notif.GetPrefix().GetElem()
-		for _, upd := range notif.GetUpdate() {
-			fullElems := combineElems(prefixElems, upd.GetPath().GetElem())
-			parentTag := ancestorTag(fullElems, listName)
-			pathAncestors := ancestorKeysFromElems(fullElems, listName)
+	collectResp := func(r *gnmi.GetResponse) {
+		if r == nil {
+			return
+		}
+		for _, notif := range r.GetNotification() {
+			prefixElems := notif.GetPrefix().GetElem()
+			for _, upd := range notif.GetUpdate() {
+				fullElems := combineElems(prefixElems, upd.GetPath().GetElem())
+				parentTag := ancestorTag(fullElems, listName)
+				pathAncestors := ancestorKeysFromElems(fullElems, listName)
 
-			raw := decodeTypedValueJSON(upd.GetVal())
-			if raw == nil {
-				continue
-			}
+				raw := decodeTypedValueJSON(upd.GetVal())
+				if raw == nil {
+					continue
+				}
 
-			taggedItems := extractListObjectsWithContext(raw, listName, keyLeaf, parentTag, pathAncestors)
-			if len(taggedItems) == 0 {
-				// Update might directly represent one list element keyed in the gNMI path.
-				if m, ok := raw.(map[string]any); ok {
-					if keyVal := pathKeyForElem(fullElems, listName, keyLeaf); keyVal != "" && jsonString(m, keyLeaf) == "" {
-						m = copyMap(m)
-						m[keyLeaf] = keyVal
-					}
-					if jsonString(m, keyLeaf) != "" {
-						taggedItems = []taggedMap{{item: m, tag: parentTag, ancestors: pathAncestors}}
+				taggedItems := extractListObjectsWithContext(raw, listName, keyLeaf, parentTag, pathAncestors)
+				if len(taggedItems) == 0 {
+					// Update might directly represent one list element keyed in the gNMI path.
+					if m, ok := raw.(map[string]any); ok {
+						if keyVal := pathKeyForElem(fullElems, listName, keyLeaf); keyVal != "" && jsonString(m, keyLeaf) == "" {
+							m = copyMap(m)
+							m[keyLeaf] = keyVal
+						}
+						if jsonString(m, keyLeaf) != "" {
+							taggedItems = []taggedMap{{item: m, tag: parentTag, ancestors: pathAncestors}}
+						}
 					}
 				}
+				for _, ti := range taggedItems {
+					addItem(ti.item, ti.tag, ti.ancestors)
+				}
 			}
-			for _, ti := range taggedItems {
-				addItem(ti.item, ti.tag, ti.ancestors)
-			}
+		}
+	}
+
+	collectResp(resp)
+	// If CONFIG returned 0 candidates (e.g. leafref targets a state-only composite leaf
+	// such as /tunnel-interface/vxlan-interface/name), fall back to GetRequest_ALL once.
+	if len(out) == 0 && !usedAll {
+		if allResp, allErr := p.gnmiGet(ctx, []*gnmi.Path{gnmiParentPath}, gnmi.GetRequest_ALL); allErr == nil {
+			collectResp(allResp)
 		}
 	}
 

@@ -1733,3 +1733,110 @@ func TestLiveSRLinux(t *testing.T) {
 	}
 	t.Logf("  TLS Unix socket verified: /system/information/version = %q", ver)
 }
+
+func TestSubinterfaceIndexVsNameLeafRefTargets(t *testing.T) {
+	sock := filepath.Join(t.TempDir(), "gnmi.sock")
+	mock, cleanup := startMockGNMIUnixServer(t, sock, false, "", "")
+	defer cleanup()
+
+	mock.handler = func(ctx context.Context, req *gnmi.GetRequest) (*gnmi.GetResponse, error) {
+		if len(req.GetPath()) == 0 || len(req.GetPath()[0].GetElem()) == 0 {
+			return &gnmi.GetResponse{}, nil
+		}
+		first := req.GetPath()[0].GetElem()[0].GetName()
+		switch first {
+		case "interface":
+			return &gnmi.GetResponse{
+				Notification: []*gnmi.Notification{
+					{
+						Update: []*gnmi.Update{
+							{
+								Path: &gnmi.Path{Elem: []*gnmi.PathElem{{Name: "interface"}}},
+								Val: &gnmi.TypedValue{
+									Value: &gnmi.TypedValue_JsonIetfVal{
+										JsonIetfVal: []byte(`{"interface":[
+											{"name":"ethernet-1/1","oper-state":"up","subinterface":[{"index":0,"admin-state":"enable"},{"index":100,"admin-state":"enable"}]},
+											{"name":"ethernet-1/2","oper-state":"up","subinterface":[{"index":0,"admin-state":"enable"}]}
+										]}`),
+									},
+								},
+							},
+						},
+					},
+				},
+			}, nil
+		case "tunnel-interface":
+			// Simulate state-only leaf "name" missing from CONFIG and present in ALL.
+			if req.GetType() == gnmi.GetRequest_CONFIG {
+				return &gnmi.GetResponse{
+					Notification: []*gnmi.Notification{
+						{
+							Update: []*gnmi.Update{
+								{
+									Path: &gnmi.Path{Elem: []*gnmi.PathElem{{Name: "tunnel-interface", Key: map[string]string{"name": "vxlan0"}}, {Name: "vxlan-interface"}}},
+									Val: &gnmi.TypedValue{
+										Value: &gnmi.TypedValue_JsonIetfVal{
+											JsonIetfVal: []byte(`{"vxlan-interface":[{"index":0,"type":"bridged"}]}`),
+										},
+									},
+								},
+							},
+						},
+					},
+				}, nil
+			}
+			return &gnmi.GetResponse{
+				Notification: []*gnmi.Notification{
+					{
+						Update: []*gnmi.Update{
+							{
+								Path: &gnmi.Path{Elem: []*gnmi.PathElem{{Name: "tunnel-interface", Key: map[string]string{"name": "vxlan0"}}, {Name: "vxlan-interface"}}},
+								Val: &gnmi.TypedValue{
+									Value: &gnmi.TypedValue_JsonIetfVal{
+										JsonIetfVal: []byte(`{"vxlan-interface":[{"index":0,"name":"vxlan0.0","type":"bridged"}]}`),
+									},
+								},
+							},
+						},
+					},
+				},
+			}, nil
+		default:
+			return &gnmi.GetResponse{}, nil
+		}
+	}
+
+	p, err := Discover(Config{SocketPath: sock})
+	if err != nil {
+		t.Fatalf("Discover: %v", err)
+	}
+	defer p.Close()
+	ctx := context.Background()
+
+	// 1. /interface/subinterface/index scoped to ethernet-1/1 -> MUST return bare indices "0", "100" (NOT "ethernet-1/1.0").
+	idxCands, err := p.QueryLeafRefTargetsScoped(ctx, "/interface/subinterface/index", map[string]string{"interface": "ethernet-1/1"})
+	if err != nil {
+		t.Fatalf("QueryLeafRefTargetsScoped(/interface/subinterface/index) err: %v", err)
+	}
+	if len(idxCands) != 2 || idxCands[0].Value != "0" || idxCands[1].Value != "100" {
+		t.Fatalf("expected bare subinterface indices [0, 100], got %+v", idxCands)
+	}
+
+	// 2. /interface/subinterface/name -> MUST return composite subinterface names ("ethernet-1/1.0", ...).
+	nameCands, err := p.QueryLeafRefTargetsScoped(ctx, "/interface/subinterface/name", nil)
+	if err != nil {
+		t.Fatalf("QueryLeafRefTargetsScoped(/interface/subinterface/name) err: %v", err)
+	}
+	if len(nameCands) != 3 || nameCands[0].Value != "ethernet-1/1.0" {
+		t.Fatalf("expected composite subinterface names starting with ethernet-1/1.0, got %+v", nameCands)
+	}
+
+	// 3. /tunnel-interface/vxlan-interface/name -> falls back to ALL when CONFIG omits state-only leaf "name".
+	vxlanNameCands, err := p.QueryLeafRefTargetsScoped(ctx, "/tunnel-interface/vxlan-interface/name", nil)
+	if err != nil {
+		t.Fatalf("QueryLeafRefTargetsScoped(/tunnel-interface/vxlan-interface/name) err: %v", err)
+	}
+	if len(vxlanNameCands) != 1 || vxlanNameCands[0].Value != "vxlan0.0" {
+		t.Fatalf("expected vxlan-interface state name [vxlan0.0], got %+v", vxlanNameCands)
+	}
+}
