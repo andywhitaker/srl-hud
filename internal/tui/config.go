@@ -36,6 +36,10 @@ type Config struct {
 	// InitialHUDOpen controls whether the right contextual HUD starts expanded.
 	InitialHUDOpen bool
 
+	// InitialLiveCollapsed starts the fixed-height bottom Live Telemetry dock
+	// collapsed to its 1-line live summary strip (useful on compact terminals).
+	InitialLiveCollapsed bool
+
 	// ColorMode controls color output degradation: "auto", "truecolor", "256", or "none".
 	ColorMode string
 

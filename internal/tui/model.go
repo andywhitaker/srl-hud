@@ -184,7 +184,7 @@ func NewModel(cfg Config) (*Model, error) {
 		width:             initW,
 		height:            initH,
 		hudOpen:           cfg.InitialHUDOpen,
-		liveDockOpen:      true,
+		liveDockOpen:      !cfg.InitialLiveCollapsed,
 		focus:             FocusCLI,
 		activeTab:         HUDTabContext,
 		mouseEnabled:      true,
@@ -700,6 +700,16 @@ func (m *Model) handleHUDKeyMsg(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			case 'l':
 				m.toggleLiveDock()
 				return m, nil
+			case 'u':
+				m.helpOpen = false
+				m.openAuthModal()
+				return m, nil
+			case 'm':
+				m.mouseEnabled = !m.mouseEnabled
+				if m.mouseEnabled {
+					return m, tea.EnableMouseCellMotion
+				}
+				return m, tea.DisableMouse
 			case 'i':
 				if m.activeTab == HUDTabXRay && m.xrayNode != nil && m.xrayNode.Name != "" {
 					m.injectCandidateCompletion(m.xrayNode.Name)

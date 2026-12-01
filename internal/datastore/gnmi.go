@@ -1041,7 +1041,7 @@ func renderPreviewFromResponse(resp *gnmi.GetResponse, reqPath *gnmi.Path) ([]st
 
 	skipKeys := make([]string, 0, len(reqKeys))
 	primaryKey := ""
-	if pk, ok := listPrimaryKey[targetName]; ok {
+	if pk, ok := model.DefaultListPrimaryKey(targetName); ok {
 		primaryKey = pk
 	}
 	for k := range reqKeys {

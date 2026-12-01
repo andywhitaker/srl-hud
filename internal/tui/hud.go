@@ -490,6 +490,9 @@ func (m *Model) buildInterfaceLeafRefRows(w int) []hudRenderedRow {
 		}
 	}
 	summary := fmt.Sprintf("%d subinterfaces (%d free) • Alt+1..9 / Click", len(subs), freeCount)
+	if m.cliCtx.Datastore == model.DatastoreCandidate && m.cliCtx.Dirty {
+		summary = fmt.Sprintf("%d subinterfaces (%d free · committed)", len(subs), freeCount)
+	}
 	add(m.styles.muted.Render(truncatePlain(summary, w)), hudHit{})
 
 	sel := clampIndex(m.selectedIdx, len(subs))
@@ -662,7 +665,11 @@ func (m *Model) buildPolicyLeafRefRows(w int) []hudRenderedRow {
 		return rows
 	}
 
-	add(m.styles.muted.Render(truncatePlain(fmt.Sprintf("%d policies • Alt+1..9 / Click to insert", len(pols)), w)), hudHit{})
+	polSummary := fmt.Sprintf("%d policies • Alt+1..9 / Click to insert", len(pols))
+	if m.cliCtx.Datastore == model.DatastoreCandidate && m.cliCtx.Dirty {
+		polSummary = fmt.Sprintf("%d policies (committed) • Alt+1..9 / Click", len(pols))
+	}
+	add(m.styles.muted.Render(truncatePlain(polSummary, w)), hudHit{})
 
 	sel := clampIndex(m.selectedIdx, len(pols))
 	for i, p := range pols {
@@ -881,7 +888,11 @@ func (m *Model) buildGenericLeafRefRows(w int) []hudRenderedRow {
 		return rows
 	}
 
-	add(m.styles.muted.Render(truncatePlain(fmt.Sprintf("%d targets • Alt+1..9 / Click to insert", len(items)), w)), hudHit{})
+	genSummary := fmt.Sprintf("%d targets • Alt+1..9 / Click to insert", len(items))
+	if m.cliCtx.Datastore == model.DatastoreCandidate && m.cliCtx.Dirty {
+		genSummary = fmt.Sprintf("%d targets (committed) • Alt+1..9 / Click", len(items))
+	}
+	add(m.styles.muted.Render(truncatePlain(genSummary, w)), hudHit{})
 
 	sel := clampIndex(m.selectedIdx, len(items))
 	for i, c := range items {
@@ -1530,6 +1541,8 @@ func (m *Model) buildHelpRows(w int) []hudRenderedRow {
 	addRow("i", "Type X-Ray node into CLI")
 	addRow("c", "Copy gNMI path (OSC 52)")
 	addRow("l", "Expand / collapse Live dock")
+	addRow("u", "Open gNMI auth modal (F6)")
+	addRow("m", "Toggle mouse mode (F7)")
 	addRow("a", "Show / hide RO children")
 	addRow("Backspace", "X-Ray back history")
 	addRow("/", "Open YANG schema search")

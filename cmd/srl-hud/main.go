@@ -50,6 +50,7 @@ func run(args []string) int {
 		useTLS         = fs.Bool("tls", false, "Enable TLS for gNMI connection (auto-detected for Unix sockets)")
 		insecureTLS    = fs.Bool("insecure", true, "Skip TLS certificate verification when using TLS")
 		noHUD          = fs.Bool("no-hud", false, "Start with the right HUD panel collapsed")
+		noLive         = fs.Bool("no-live", false, "Start with the bottom Live Telemetry dock collapsed to a 1-line summary bar")
 		colorMode      = fs.String("color", "auto", "Color profile: auto|truecolor|256|none")
 		cachePath      = fs.String("cache-path", "", "Path to YANG schema cache file (default: /var/cache/srl-hud/schema.gob or ~/.cache/srl-hud/schema.gob)")
 		rebuildCache   = fs.Bool("rebuild-cache", false, "Force rebuild of the YANG schema cache")
@@ -156,9 +157,10 @@ func run(args []string) int {
 		ConnectFunc: func(user, pass string) (model.DataProvider, error) {
 			return datastore.ConnectWithCredentials(baseDSCfg, user, pass)
 		},
-		DefaultUsername: defaultUser,
-		InitialHUDOpen:  !*noHUD,
-		ColorMode:       normalizedColor,
+		DefaultUsername:      defaultUser,
+		InitialHUDOpen:       !*noHUD,
+		InitialLiveCollapsed: *noLive,
+		ColorMode:            normalizedColor,
 		Version:         version,
 	})
 	if err != nil {

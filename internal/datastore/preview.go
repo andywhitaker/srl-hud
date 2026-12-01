@@ -5,6 +5,8 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+
+	"srl-hud/internal/model"
 )
 
 const (
@@ -137,7 +139,7 @@ func formatScalarSlice(items []any) ([]string, bool) {
 }
 
 func detectListItemKey(listName string, item map[string]any) (string, string) {
-	if pk, ok := listPrimaryKey[listName]; ok {
+	if pk, ok := model.DefaultListPrimaryKey(listName); ok {
 		if val := jsonString(item, pk); val != "" {
 			return pk, val
 		}

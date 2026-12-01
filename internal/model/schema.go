@@ -165,3 +165,57 @@ func NormalizePath(p string) string {
 	}
 	return "/" + strings.Join(clean, "/")
 }
+
+// defaultListPrimaryKeys maps standard SR Linux YANG list names to their primary key leaf name
+// when a compiled SchemaIndex is unavailable or lacks a given subtree.
+var defaultListPrimaryKeys = map[string]string{
+	"interface":         "name",
+	"subinterface":      "index",
+	"address":           "ip-prefix",
+	"network-instance":  "name",
+	"instance":          "name",
+	"group":             "group-name",
+	"neighbor":          "peer-address",
+	"afi-safi":          "afi-safi-name",
+	"policy":            "name",
+	"statement":         "name",
+	"prefix-set":        "name",
+	"prefix":            "ip-prefix",
+	"community-set":     "name",
+	"as-path-set":       "name",
+	"tag-set":           "name",
+	"route":             "prefix",
+	"next-hop-group":    "name",
+	"next-hop":          "index",
+	"acl-filter":        "name",
+	"ipv4-filter":       "name",
+	"ipv6-filter":       "name",
+	"entry":             "sequence-id",
+	"grpc-server":       "name",
+	"tls-profile":       "name",
+	"profile":           "name",
+	"server-profile":    "name",
+	"client-profile":    "name",
+	"user":              "username",
+	"role":              "rolename",
+	"tunnel-interface":  "name",
+	"vxlan-interface":   "index",
+	"bgp-vpn-instance":  "id",
+	"bgp-evpn-instance": "id",
+	"area":              "area-id",
+	"vrrp-group":        "virtual-router-id",
+	"application":       "name",
+	"component":         "name",
+	"card":              "slot-id",
+	"mda":               "slot-id",
+	"port":              "port-id",
+	"peer":              "address",
+	"server":            "address",
+}
+
+// DefaultListPrimaryKey returns the standard SR Linux YANG primary key leaf name
+// for a known list segment (e.g. "subinterface" -> "index", "group" -> "group-name").
+func DefaultListPrimaryKey(listName string) (string, bool) {
+	k, ok := defaultListPrimaryKeys[listName]
+	return k, ok
+}

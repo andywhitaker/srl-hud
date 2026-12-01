@@ -3017,3 +3017,51 @@ func TestReadOnlyModeRestrictsListKeysToExistingInstances(t *testing.T) {
 		t.Fatalf("candidate mode afi-safi should show valid identityref choices, got %+v", resCandAfi)
 	}
 }
+
+func TestNoLiveFlagHUDFallbackKeysAndDirtyCandidateCue(t *testing.T) {
+	m, err := NewModel(Config{
+		Schema:               newMockSchema(),
+		Data:                 newMockDataProvider(),
+		InitialHUDOpen:       true,
+		InitialLiveCollapsed: true,
+		ColorMode:            "none",
+	})
+	if err != nil {
+		t.Fatalf("NewModel: %v", err)
+	}
+	m.Update(tea.WindowSizeMsg{Width: 140, Height: 40})
+
+	// 1. InitialLiveCollapsed (--no-live) starts with the Live Dock collapsed to its 1-line strip.
+	if m.LiveDockOpen() {
+		t.Fatalf("expected InitialLiveCollapsed=true to start with LiveDockOpen=false")
+	}
+
+	// 2. Dirty candidate prompt (* candidate) shows "(committed)" cue in policy/interface assist summaries.
+	m.FeedVTOutput([]byte("--{ +* candidate shared default }--[ network-instance default protocols bgp group SPINES ]--\r\nA:root@leaf1# import-policy "))
+	runCmd(m, m.EvaluateContextNow())
+	dirtyView := parser.StripANSI(m.View())
+	if !strings.Contains(dirtyView, "(committed)") {
+		t.Fatalf("expected dirty candidate assist summary to include '(committed)', got:\n%s", dirtyView)
+	}
+
+	// 3. Terminal-proof HUD-focused fallback keys: 'u' opens Auth modal, 'm' toggles mouse capture.
+	m.focus = FocusHUD
+	m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'u'}})
+	if !m.AuthModalOpen() {
+		t.Fatalf("expected 'u' when HUD focused to open Auth modal")
+	}
+	m.Update(tea.KeyMsg{Type: tea.KeyEsc})
+	if m.AuthModalOpen() {
+		t.Fatalf("expected Esc to close Auth modal")
+	}
+
+	m.focus = FocusHUD
+	_, cmd := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'m'}})
+	if m.MouseEnabled() || cmd == nil {
+		t.Fatalf("expected 'm' when HUD focused to disable mouse capture")
+	}
+	_, cmd = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'m'}})
+	if !m.MouseEnabled() || cmd == nil {
+		t.Fatalf("expected second 'm' when HUD focused to re-enable mouse capture")
+	}
+}

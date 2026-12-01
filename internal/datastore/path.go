@@ -9,54 +9,9 @@ import (
 	"strings"
 
 	"github.com/openconfig/gnmi/proto/gnmi"
-)
 
-// listPrimaryKey maps common SR Linux YANG list names to their primary key leaf name.
-// Used when converting concrete CLI paths (without explicit [key=val] brackets) into gNMI paths.
-var listPrimaryKey = map[string]string{
-	"interface":         "name",
-	"subinterface":      "index",
-	"address":           "ip-prefix",
-	"network-instance":  "name",
-	"instance":          "name",
-	"group":             "group-name",
-	"neighbor":          "peer-address",
-	"afi-safi":          "afi-safi-name",
-	"policy":            "name",
-	"statement":         "name",
-	"prefix-set":        "name",
-	"prefix":            "ip-prefix",
-	"community-set":     "name",
-	"as-path-set":       "name",
-	"tag-set":           "name",
-	"route":             "prefix",
-	"next-hop-group":    "name",
-	"next-hop":          "index",
-	"acl-filter":        "name",
-	"ipv4-filter":       "name",
-	"ipv6-filter":       "name",
-	"entry":             "sequence-id",
-	"grpc-server":       "name",
-	"tls-profile":       "name",
-	"profile":           "name",
-	"server-profile":    "name",
-	"client-profile":    "name",
-	"user":              "username",
-	"role":              "rolename",
-	"tunnel-interface":  "name",
-	"vxlan-interface":   "index",
-	"bgp-vpn-instance":  "id",
-	"bgp-evpn-instance": "id",
-	"area":              "area-id",
-	"vrrp-group":        "virtual-router-id",
-	"application":       "name",
-	"component":         "name",
-	"card":              "slot-id",
-	"mda":               "slot-id",
-	"port":              "port-id",
-	"peer":              "address",
-	"server":            "address",
-}
+	"srl-hud/internal/model"
+)
 
 // listSecondaryKeys maps multi-key SR Linux lists to their secondary named key leaves.
 var listSecondaryKeys = map[string]map[string]bool{
@@ -300,7 +255,7 @@ func cliTokensToGNMIPath(tokens []string) *gnmi.Path {
 		name := stripModulePrefix(tokens[i])
 		elem := &gnmi.PathElem{Name: name}
 
-		if keyName, isList := listPrimaryKey[name]; isList && i+1 < len(tokens) {
+		if keyName, isList := model.DefaultListPrimaryKey(name); isList && i+1 < len(tokens) {
 			next := tokens[i+1]
 			// Only consume next token as a list key if it is not itself a known child
 			// keyword that indicates an already-normalized schema path.
@@ -426,7 +381,7 @@ func ancestorKeyLeaf(listName string) string {
 	if k, ok := knownListNodes[listName]; ok {
 		return k
 	}
-	if k, ok := listPrimaryKey[listName]; ok {
+	if k, ok := model.DefaultListPrimaryKey(listName); ok {
 		return k
 	}
 	return "name"

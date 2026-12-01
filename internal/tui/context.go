@@ -514,7 +514,7 @@ func resolveLeafRefObjectPath(
 			out = append(out, seg+"["+ancKey+"="+scopeVal+"]")
 			continue
 		}
-		if (segNode != nil && segNode.IsList()) || knownDefaultKeyName[seg] != "" {
+		if _, isKnown := model.DefaultListPrimaryKey(seg); (segNode != nil && segNode.IsList()) || isKnown {
 			ancKey := primaryKeyLeafForSegment(seg, segNode)
 			out = append(out, seg+"["+ancKey+"=*]")
 			continue
@@ -529,7 +529,7 @@ func primaryKeyLeafForSegment(seg string, node *model.SchemaNode) string {
 	if node != nil && len(node.Keys) > 0 && node.Keys[0] != "" {
 		return node.Keys[0]
 	}
-	if k, ok := knownDefaultKeyName[seg]; ok && k != "" {
+	if k, ok := model.DefaultListPrimaryKey(seg); ok && k != "" {
 		return k
 	}
 	return "name"
@@ -576,38 +576,6 @@ func lastPathSegment(schemaPath string) string {
 		return p[idx+1:]
 	}
 	return p
-}
-
-// knownDefaultKeyName provides standard SR Linux YANG key leaf names when SchemaIndex
-// is nil or lacks a given list node, used for formatting copyable gNMI paths.
-var knownDefaultKeyName = map[string]string{
-	"interface":        "name",
-	"subinterface":     "index",
-	"address":          "ip-prefix",
-	"network-instance": "name",
-	"group":            "group-name",
-	"neighbor":         "peer-address",
-	"policy":           "name",
-	"statement":        "name",
-	"prefix-set":       "name",
-	"prefix":           "ip-prefix",
-	"community-set":    "name",
-	"as-path-set":      "name",
-	"entry":            "sequence-id",
-	"acl-filter":       "name",
-	"ipv4-filter":      "name",
-	"ipv6-filter":      "name",
-	"route":            "prefix",
-	"next-hop-group":   "name",
-	"grpc-server":      "name",
-	"instance":         "name",
-	"area":             "area-id",
-	"tunnel-interface": "name",
-	"vxlan-interface":  "index",
-	"profile":          "name",
-	"server-profile":   "name",
-	"client-profile":   "name",
-	"tls-profile":      "name",
 }
 
 // buildGNMIPath converts concrete SR Linux CLI path segments into a standard gNMI path
@@ -662,7 +630,7 @@ func buildGNMIPath(concreteSegments []string, schema model.SchemaIndex) string {
 		}
 
 		if node == nil {
-			if keyName, isKnownList := knownDefaultKeyName[seg]; isKnownList && i < len(concreteSegments) {
+			if keyName, isKnownList := model.DefaultListPrimaryKey(seg); isKnownList && i < len(concreteSegments) {
 				val := concreteSegments[i]
 				i++
 				out = append(out, seg+"["+keyName+"="+val+"]")
