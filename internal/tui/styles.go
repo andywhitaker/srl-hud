@@ -25,7 +25,6 @@ type themeStyles struct {
 	tabActive       lipgloss.Style
 	tabInactive     lipgloss.Style
 	tabHintBadge    lipgloss.Style
-	pinBadgeActive  lipgloss.Style
 	zoneSeparator   lipgloss.Style
 	sectionTitle    lipgloss.Style
 	subtleRule      lipgloss.Style
@@ -119,7 +118,6 @@ func newThemeStyles(profile termenv.Profile) themeStyles {
 		tabActive:       s().Foreground(cBright).Background(cTabActiveBg).Bold(true),
 		tabInactive:     s().Foreground(cMuted).Background(cBarBg),
 		tabHintBadge:    s().Foreground(cAmber).Background(cBarBg).Bold(true),
-		pinBadgeActive:  s().Foreground(cAmber).Background(cBarBg).Bold(true),
 		zoneSeparator:   s().Foreground(cBorderFocus),
 		sectionTitle:    s().Foreground(cAccent).Bold(true),
 		subtleRule:      s().Foreground(cSubtle),

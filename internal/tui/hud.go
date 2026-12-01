@@ -366,24 +366,16 @@ func (m *Model) renderHUDHeader(width int) string {
 	m.hudTab1EndX = tab1W
 	m.hudTab2EndX = tab1W + tab2W
 
-	// Right-aligned controls: [PINNED]/[Pin] [?] [×] (adaptively omit Pin on very narrow panes).
+	// Right-aligned controls: [?] [×].
 	closeTag := m.styles.muted.Render("[×]")
 	helpTag := m.styles.muted.Render("[?]")
 	if m.helpOpen {
 		helpTag = m.styles.backBadge.Render("[?]")
 	}
-	pinTag := ""
-	if m.hudPinned {
-		pinTag = m.styles.pinBadgeActive.Render("[PINNED]")
-	} else if width >= tab1W+tab2W+15 {
-		pinTag = m.styles.muted.Render("[Pin]")
-	}
 
 	var rightParts []string
-	if pinTag != "" {
-		rightParts = append(rightParts, pinTag)
-	}
-	if width >= tab1W+tab2W+8 {
+	showHelp := width >= tab1W+tab2W+8
+	if showHelp {
 		rightParts = append(rightParts, helpTag)
 	}
 	rightParts = append(rightParts, closeTag)
@@ -394,7 +386,6 @@ func (m *Model) renderHUDHeader(width int) string {
 	gap := width - leftW - rightW
 
 	// Reset dynamic header click boundaries and compute exact column spans.
-	m.hudPinStartX, m.hudPinEndX = 0, 0
 	m.hudHelpStartX, m.hudHelpEndX = 0, 0
 	m.hudCloseStartX = max(0, width-lipgloss.Width(closeTag))
 
@@ -404,13 +395,7 @@ func (m *Model) renderHUDHeader(width int) string {
 	}
 
 	curX := leftW + gap
-	if pinTag != "" {
-		pw := lipgloss.Width(pinTag)
-		m.hudPinStartX = curX
-		m.hudPinEndX = curX + pw
-		curX += pw + 1
-	}
-	if width >= tab1W+tab2W+8 {
+	if showHelp {
 		hw := lipgloss.Width(helpTag)
 		m.hudHelpStartX = curX
 		m.hudHelpEndX = curX + hw
@@ -424,7 +409,7 @@ func (m *Model) renderHUDHeader(width int) string {
 
 // buildContextHeaderRows renders the fixed 2-row top Context Header for 1:Context:
 //   Row 0: Single-line left-truncated path (NEVER wraps, keeping Row 5 locked in place!)
-//   Row 1: Datastore mode badge (+ PINNED pill when frozen, or compact RW/RO kind hint)
+//   Row 1: Datastore mode badge
 func (m *Model) buildContextHeaderRows(w int) []hudRenderedRow {
 	anchorPath := m.resolved.GNMIPath
 	if m.resolved.ViewKind != HUDViewOverview && m.resolved.PromptGNMIPath != "" && m.resolved.PromptGNMIPath != "/" {
@@ -439,13 +424,6 @@ func (m *Model) buildContextHeaderRows(w int) []hudRenderedRow {
 	row0 := m.styles.pathText.Render(truncatePathLeft(anchorPath, w))
 
 	modeLine := m.formatDatastoreModeBanner(w)
-	if m.hudPinned {
-		if modeLine == "" {
-			modeLine = formatBadge(m.styles.badgeWarn, "PINNED") + " " + m.styles.muted.Render("F7/p to unpin")
-		} else {
-			modeLine = formatBadge(m.styles.badgeWarn, "PINNED") + " " + modeLine
-		}
-	}
 	if modeLine == "" {
 		modeLine = m.styles.muted.Render(truncatePlain("Navigate CLI or click output to X-Ray.", w))
 	}
@@ -1523,7 +1501,6 @@ func (m *Model) buildHelpRows(w int) []hudRenderedRow {
 	addRow("F4", "gNMI live auth modal")
 	addRow("F5", "Force refresh live data")
 	addRow("F6", "Fuzzy YANG schema search")
-	addRow("F7", "Pin / unpin right HUD")
 	addRow("F8 / Alt+l", "Toggle Live Telemetry dock")
 	addRow("Alt+1..9", "Quick-insert assist choice")
 	addRow("Alt+- / =", "Narrow / widen HUD pane")
@@ -1537,7 +1514,6 @@ func (m *Model) buildHelpRows(w int) []hudRenderedRow {
 	addRow("Enter", "Insert choice or X-Ray child")
 	addRow("i", "Type X-Ray node into CLI")
 	addRow("c", "Copy gNMI path (OSC 52)")
-	addRow("p", "Pin / unpin right HUD")
 	addRow("l", "Expand / collapse Live dock")
 	addRow("a", "Show / hide RO children")
 	addRow("Backspace", "X-Ray back history")
@@ -1660,7 +1636,7 @@ func (m *Model) renderFooter(width int) string {
 	}
 
 	// Right-side hints (adaptively shortened for narrow terminals).
-	hintsPlain := " F1 Help • F2 HUD • F4 Auth • F6 Search • F7 Pin "
+	hintsPlain := " F1 Help • F2 HUD • F4 Auth • F6 Search • F8 Live "
 	if width < 126 {
 		hintsPlain = " F1 Help • F2 HUD • F4 Auth • F6 Search "
 	}

@@ -2526,36 +2526,8 @@ func TestCalmUXTwoZonePinHelpLiveChildXRay(t *testing.T) {
 		t.Fatalf("expected liveInterface for ethernet-1/1, got %+v", m.liveInterface)
 	}
 
-	// 4. HUD Pin / Freeze (F7): pinning freezes the right HUD on ethernet-1/1 even while
-	//    navigating to another CLI context, while the footer stays live; unpinning syncs immediately.
-	_, cmd := m.Update(tea.KeyMsg{Type: tea.KeyF7})
-	runCmd(m, cmd)
-	if !m.HUDPinned() {
-		t.Fatalf("expected F7 to pin HUD")
-	}
-	m.FeedVTOutput([]byte("\x1b[2J\x1b[H--{ candidate shared default }--[ network-instance default ]--\r\nA:root@leaf1# "))
-	runCmd(m, m.EvaluateContextNow())
-	pinnedView := parser.StripANSI(m.View())
-	if !strings.Contains(pinnedView, "[PINNED]") || !strings.Contains(pinnedView, "LIVE INTERFACE (ethernet-1/1)") {
-		t.Errorf("expected pinned HUD to retain ethernet-1/1 live card and [PINNED] badge, got:\n%s", pinnedView)
-	}
-	if !strings.Contains(pinnedView, "/network-instance/default") {
-		t.Errorf("expected footer breadcrumb to stay live while pinned, got:\n%s", pinnedView)
-	}
-	// Unpin via F7 -> immediately syncs to /network-instance/default.
-	_, cmd = m.Update(tea.KeyMsg{Type: tea.KeyF7})
-	runCmd(m, cmd)
-	if m.HUDPinned() {
-		t.Fatalf("expected second F7 to unpin HUD")
-	}
-	if m.resolved.SchemaPath != "/network-instance" {
-		t.Fatalf("expected unpinning to sync resolved path to /network-instance, got %q", m.resolved.SchemaPath)
-	}
-
-	// 5. Live Child X-Ray + [i] Insert: clicking/activating child `description` under ethernet-1/1
+	// 4. Live Child X-Ray + [i] Insert: clicking/activating child `description` under ethernet-1/1
 	//    fetches its concrete live value in X-Ray and supports pressing 'i' to type it into CLI.
-	m.FeedVTOutput([]byte("\x1b[2J\x1b[H--{ running }--[ interface ethernet-1/1 ]--\r\nA:root@leaf1# "))
-	runCmd(m, m.EvaluateContextNow())
 	descNode, _ := m.cfg.Schema.Lookup("/interface/description")
 	runCmd(m, m.inspectChildSchemaPath(descNode))
 	childXRayView := parser.StripANSI(m.View())

@@ -111,9 +111,6 @@ type Model struct {
 	// in Context Overview while in running or candidate mode (default false = Config only).
 	showAllSchemaNodes bool
 
-	// hudPinned freezes the right HUD context/assist panel while the user navigates elsewhere.
-	hudPinned bool
-
 	// liveDockOpen controls whether the fixed-height bottom Live Telemetry dock is expanded
 	// (true) or collapsed to a 1-line live summary strip (false). Toggle with F8 / 'l' / click.
 	liveDockOpen   bool
@@ -131,8 +128,6 @@ type Model struct {
 	hudHits           []hudHit
 	hudTab1EndX       int
 	hudTab2EndX       int
-	hudPinStartX      int
-	hudPinEndX        int
 	hudHelpStartX     int
 	hudHelpEndX       int
 	hudCloseStartX    int
@@ -592,9 +587,6 @@ func (m *Model) handleKeyMsg(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.openSearch()
 		return m, nil
 
-	case tea.KeyF7:
-		return m, m.toggleHUDPin()
-
 	case tea.KeyF8:
 		m.toggleLiveDock()
 		return m, nil
@@ -703,8 +695,6 @@ func (m *Model) handleHUDKeyMsg(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 				m.showAllSchemaNodes = !m.showAllSchemaNodes
 				m.selectedIdx = 0
 				return m, nil
-			case 'p':
-				return m, m.toggleHUDPin()
 			case 'l':
 				m.toggleLiveDock()
 				return m, nil
@@ -876,7 +866,7 @@ func (m *Model) handleMouseMsg(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 			if m.hudCloseStartX == 0 && lay.RightW > 0 {
 				_ = m.renderHUDHeader(lay.RightW)
 			}
-			// Tab bar clicks: [1:Context] [2:X-Ray] ... [Pin] [?] [×]
+			// Tab bar clicks: [1:Context] [2:X-Ray] ... [?] [×]
 			if m.hudCloseStartX > 0 && relX >= m.hudCloseStartX {
 				m.helpOpen = false
 				m.toggleHUD()
@@ -885,9 +875,6 @@ func (m *Model) handleMouseMsg(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 			if m.hudHelpEndX > m.hudHelpStartX && relX >= m.hudHelpStartX && relX < m.hudHelpEndX {
 				m.toggleHelp()
 				return m, nil
-			}
-			if m.hudPinEndX > m.hudPinStartX && relX >= m.hudPinStartX && relX < m.hudPinEndX {
-				return m, m.toggleHUDPin()
 			}
 			tab1End := m.hudTab1EndX
 			if tab1End <= 0 {
@@ -1318,20 +1305,6 @@ func (m *Model) toggleHelp() {
 	}
 }
 
-// toggleHUDPin freezes or unfreezes the right HUD context/assist pane.
-// Unpinning immediately syncs the HUD to the current CLI context.
-func (m *Model) toggleHUDPin() tea.Cmd {
-	if !m.hudOpen {
-		m.hudOpen = true
-		m.applyLayoutResize()
-	}
-	m.hudPinned = !m.hudPinned
-	if !m.hudPinned {
-		return m.EvaluateContextNow()
-	}
-	return nil
-}
-
 // toggleLiveDock expands or collapses the fixed-height bottom Live Telemetry dock.
 func (m *Model) toggleLiveDock() {
 	if !m.hudOpen {
@@ -1392,19 +1365,10 @@ func (m *Model) EvaluateContextNow() tea.Cmd {
 	m.cliCtx = parser.ParsePromptAndLineWithWidth(lines, cursorRow, paneW)
 
 	// Instant post-commit refresh: when the '*' dirty flag clears (Dirty: true -> false),
-	// immediately invalidate datastore caches even if the HUD is pinned.
+	// immediately invalidate datastore caches.
 	committed := prevDirty && !m.cliCtx.Dirty
 	if committed {
 		m.invalidateDatastoreCaches()
-	}
-
-	// When the HUD is pinned (F7 / 'p'), keep the footer's datastore/path fresh but
-	// leave the right HUD's resolved context, scroll position, and live card anchored.
-	if m.hudPinned {
-		if committed {
-			return m.fetchContextDataCmd(true)
-		}
-		return nil
 	}
 
 	m.resolved = resolveActiveContext(m.cliCtx, m.cfg.Schema)
@@ -1800,9 +1764,6 @@ func (m *Model) Layout() Layout { return m.layout }
 
 // HUDOpen reports whether the right HUD panel is currently expanded.
 func (m *Model) HUDOpen() bool { return m.hudOpen }
-
-// HUDPinned reports whether the right HUD panel is currently frozen/pinned.
-func (m *Model) HUDPinned() bool { return m.hudPinned }
 
 // LiveDockOpen reports whether the bottom Live Telemetry dock is expanded.
 func (m *Model) LiveDockOpen() bool { return m.liveDockOpen }
