@@ -24,6 +24,7 @@ const maxXRayHistory = 20
 type xraySnapshot struct {
 	target        *model.ClickedTarget
 	node          *model.SchemaNode
+	datastore     string
 	stateValue    string
 	stateErr      error
 	policy        *model.RoutingPolicyInfo
@@ -110,6 +111,7 @@ type Model struct {
 	// YANG X-Ray state.
 	xrayTarget        *model.ClickedTarget
 	xrayNode          *model.SchemaNode
+	xrayDatastore     string
 	xrayStateValue    string
 	xrayStateLoading  bool
 	xrayStateErr      error
@@ -419,14 +421,25 @@ func (m *Model) View() string {
 	if lay.ShowHUD {
 		rightLines := m.renderHUD(lay.RightW, lay.BodyH)
 		divStyle := m.styles.dividerIdle
-		if m.focus == FocusHUD || m.draggingDivider {
+		divGlyph := "│"
+		if m.draggingDivider {
+			divStyle = m.styles.dividerDragging
+			divGlyph = "┃"
+		} else if m.focus == FocusHUD {
 			divStyle = m.styles.dividerFocused
 		}
-		divChar := divStyle.Render("│")
+		divChar := divStyle.Render(divGlyph)
+		gripChar := m.styles.dividerFocused.Render("┃")
+		gripStart := lay.BodyH/2 - 1
+		gripEnd := lay.BodyH/2 + 1
 
 		bodyLines = make([]string, 0, lay.BodyH)
 		for y := 0; y < lay.BodyH; y++ {
-			bodyLines = append(bodyLines, leftLines[y]+divChar+rightLines[y])
+			sep := divChar
+			if !m.draggingDivider && lay.BodyH >= 8 && y >= gripStart && y <= gripEnd {
+				sep = gripChar
+			}
+			bodyLines = append(bodyLines, leftLines[y]+sep+rightLines[y])
 		}
 	} else {
 		bodyLines = make([]string, 0, lay.BodyH)
@@ -489,17 +502,20 @@ func (m *Model) handleKeyMsg(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return m, m.forceRefreshCmd()
 	}
 
-	// Alt+[ / Alt+] resize the HUD divider by +/-4 columns when HUD is open;
+	// Terminal-safe HUD width resize hotkeys:
+	//   Alt+= / Alt++ / Alt+, (and Alt+[) widen the right HUD by +4 cols
+	//   Alt+- / Alt+. (and Alt+]) narrow the right HUD by -4 cols
+	// Note: Alt+[ sends ESC+[ (ANSI CSI) in many terminals, so Alt+-/= and Alt+,/. are the primary bindings.
 	// Alt+1 .. Alt+9 quick insert candidates directly into PTY stdin even while CLI is focused!
 	if msg.Alt && msg.Type == tea.KeyRunes && len(msg.Runes) == 1 {
 		r := msg.Runes[0]
-		if (r == '[' || r == ']') && m.hudOpen && m.layout.ShowHUD {
+		if (r == '=' || r == '+' || r == ',' || r == '[' || r == '-' || r == '.' || r == ']') && m.hudOpen && m.layout.ShowHUD {
 			baseW := m.layout.RightW
 			if m.hudWidthOverride > 0 {
 				baseW = m.hudWidthOverride
 			}
 			delta := 4
-			if r == ']' {
+			if r == '-' || r == '.' || r == ']' {
 				delta = -4
 			}
 			m.hudWidthOverride = clampHUDWidthOverride(m.width, baseW+delta)
@@ -771,30 +787,58 @@ func (m *Model) handleMouseMsg(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 
-	// Left PTY Pane click -> Click-to-Inspect YANG X-Ray!
+	// Left PTY Pane click -> Focus CLI, or Click-to-Inspect YANG X-Ray when clicking directly on output text.
 	if msg.X >= 0 && msg.X < lay.LeftW && msg.Y >= 0 && msg.Y < lay.BodyH {
+		wasHUDFocused := m.focus == FocusHUD
 		m.focus = FocusCLI
-		return m, m.handleLeftPaneClick(msg.X, msg.Y)
+		if wasHUDFocused && !msg.Alt && !msg.Ctrl {
+			// Clicking back into the main CLI window from the HUD restores keyboard focus
+			// without accidentally hijacking the right panel into YANG X-Ray.
+			return m, nil
+		}
+		return m, m.handleLeftPaneClick(msg.X, msg.Y, msg.Alt || msg.Ctrl)
 	}
 
 	return m, nil
 }
 
 // handleLeftPaneClick maps a viewport coordinate in the left sr_cli pane to the scrollback+screen
-// buffer, resolves the clicked line via parser.ResolveClickedLine, opens the HUD in YANG X-Ray
+// buffer, resolves the clicked line via parser.ResolveClickedLineWithWidth, opens the HUD in YANG X-Ray
 // mode, and kicks off async live state / referenced object fetches.
-func (m *Model) handleLeftPaneClick(col, row int) tea.Cmd {
-	allLines, sbCount, _, _ := extractBufferLines(m.emu, clickContextScroll)
+func (m *Model) handleLeftPaneClick(col, row int, allowPromptRow bool) tea.Cmd {
+	allLines, sbCount, cursorRow, _ := extractBufferLines(m.emu, clickContextScroll)
 	if len(allLines) == 0 {
 		return nil
 	}
 
 	absRow := sbCount - m.leftScrollOffset + row
-	if absRow < 0 {
-		absRow = 0
+	if absRow < 0 || absRow >= len(allLines) {
+		return nil
 	}
-	if absRow >= len(allLines) {
-		absRow = len(allLines) - 1
+
+	// Ignore clicks on blank lines or empty whitespace margin to the left/right of text,
+	// so clicking empty space to refocus the terminal never switches to X-Ray.
+	clickedLine := allLines[absRow]
+	trimmedRight := strings.TrimRight(clickedLine, " \t")
+	trimmed := strings.TrimSpace(clickedLine)
+	if trimmed == "" {
+		return nil
+	}
+	leftPad := len(clickedLine) - len(strings.TrimLeft(clickedLine, " \t"))
+	if !allowPromptRow && (col < leftPad || col >= len(trimmedRight)) {
+		return nil
+	}
+
+	// On normal single clicks (without Alt/Ctrl), clicking the active live prompt line
+	// (or the --{ ... }-- header immediately above it) just focuses the CLI rather than
+	// flipping the right panel away from Context into X-Ray.
+	if !allowPromptRow && m.leftScrollOffset == 0 {
+		if row == cursorRow {
+			return nil
+		}
+		if m.cliCtx.PromptRow >= 0 && (row == m.cliCtx.PromptRow || row == m.cliCtx.PromptRow-1) {
+			return nil
+		}
 	}
 
 	paneW := 0
@@ -803,6 +847,11 @@ func (m *Model) handleLeftPaneClick(col, row int) tea.Cmd {
 	}
 	target := parser.ResolveClickedLineWithWidth(allLines, absRow, col, paneW, m.cliCtx, m.cfg.Schema)
 	if target.SchemaPath == "" && target.ReconstructedPath == "" {
+		return nil
+	}
+	// Ignore clicks on empty/header prompt lines unless explicitly Alt/Ctrl-clicked.
+	if !allowPromptRow && target.Source == model.ClickSourcePrompt &&
+		(strings.HasPrefix(trimmed, "--{") || strings.HasSuffix(trimmed, "#")) {
 		return nil
 	}
 
@@ -818,6 +867,7 @@ func (m *Model) handleLeftPaneClick(col, row int) tea.Cmd {
 	tCopy := target
 	m.xrayTarget = &tCopy
 	m.xrayNode = m.lookupSchemaWithFallback(target.SchemaPath)
+	m.xrayDatastore = m.cliCtx.Datastore
 	m.xrayStateValue = ""
 	m.xrayStateErr = nil
 	m.xrayPolicy = nil
@@ -832,10 +882,10 @@ func (m *Model) handleLeftPaneClick(col, row int) tea.Cmd {
 
 	var cmds []tea.Cmd
 
-	// Async live operational/running state lookup.
+	// Async live operational/running state lookup respecting active datastore mode.
 	if m.dataConnected() && target.ReconstructedPath != "" && target.ReconstructedPath != "/" {
 		m.xrayStateLoading = true
-		cmds = append(cmds, fetchStateValueCmd(m.cfg.Data, seq, target.ReconstructedPath))
+		cmds = append(cmds, fetchDatastoreValueCmd(m.cfg.Data, seq, target.ReconstructedPath, m.cliCtx.Datastore))
 	} else {
 		m.xrayStateLoading = false
 	}
@@ -957,6 +1007,7 @@ func (m *Model) pushXRayHistory(nextSchemaPath, nextReconstructedPath, nextRefVa
 
 	snap := xraySnapshot{
 		node:       m.xrayNode,
+		datastore:  m.xrayDatastore,
 		stateValue: m.xrayStateValue,
 		stateErr:   m.xrayStateErr,
 		policy:     m.xrayPolicy,
@@ -991,6 +1042,7 @@ func (m *Model) popXRayHistory() bool {
 	m.activeTab = HUDTabXRay
 	m.xrayTarget = snap.target
 	m.xrayNode = snap.node
+	m.xrayDatastore = snap.datastore
 	m.xrayStateValue = snap.stateValue
 	m.xrayStateErr = snap.stateErr
 	m.xrayStateLoading = false
@@ -1265,7 +1317,12 @@ func (m *Model) visibleOverviewChildren() []*model.SchemaNode {
 	}
 	out := make([]*model.SchemaNode, len(children))
 	copy(out, children)
+	stateMode := m.cliCtx.Datastore == model.DatastoreState
 	sort.Slice(out, func(i, j int) bool {
+		if stateMode && out[i].Config != out[j].Config {
+			// In state mode, surface RO operational state leaves first.
+			return !out[i].Config
+		}
 		return out[i].Name < out[j].Name
 	})
 	return out

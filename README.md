@@ -17,7 +17,8 @@ On-box contextual HUD and click-to-inspect YANG X-Ray TUI wrapper for Nokia SR L
   - **Scoped Generic `leafref` & Container overview**: Scoped live candidates and live object previews for any YANG `leafref` (`prefix-set`, `peer-group`, TLS profiles, ACLs, etc.) plus schema children overview when navigating containers.
   - **Click / Hotkey Insertion**: Click a candidate row or press `Alt+1`..`Alt+9` to inject the selected value directly into the active `sr_cli` command line.
 - **One-Key In-TUI gNMI Login Modal (`F4`)**: Press `F4` (or click `YANG-only` / `gNMI ✓` on the footer bar) to authenticate directly in memory with a masked password input and immediately enable live gNMI queries and realtime `Subscribe` streams without restarting `sr_cli`.
-- **Resizable Split Divider**: Drag the vertical HUD border with the mouse or press `Alt+[` / `Alt+]` to widen/narrow the HUD pane in 4-column increments.
+- **Resizable Split Divider**: Drag the vertical HUD border (`┃` center grip) with the mouse or press `Alt+-` / `Alt+=` (or `Alt+,` / `Alt+.`) to narrow/widen the HUD pane in 4-column increments.
+- **Datastore Mode Awareness (`running` / `candidate` / `state`)**: Distinct color-coded badges and mode-aware HUD behavior — `state` mode prioritizes `RO` operational leaves and queries `STATE` in X-Ray; `running` and `candidate` prioritize `CONFIG` with a prominent `*` uncommitted indicator when dirty.
 - **Graceful Degradation**: Runs directly on SR Linux as a standalone binary (no `app_mgr` daemon or NDK registration). If no gNMI socket or credentials are available at startup, `srl-hud` launches in YANG-only mode and lets you authenticate at any time via `F4`.
 
 ## Keybindings & Mouse Controls
@@ -29,10 +30,10 @@ On-box contextual HUD and click-to-inspect YANG X-Ray TUI wrapper for Nokia SR L
 | `F3` | Toggle mouse capture on/off (native `Shift+Drag` copy/paste always works) |
 | `F4` (or click footer `YANG-only`/`gNMI ✓`) | Open in-TUI gNMI login modal (in-memory credentials only) |
 | `F5` (or `r` in HUD) | Refresh live gNMI data and restart active realtime stream |
-| `Alt+[` / `Alt+]` | Widen / narrow right HUD panel by 4 columns |
-| Drag vertical divider | Resize CLI vs. HUD split width smoothly with the mouse |
+| `Alt+-` / `Alt+=` (or `Alt+,` / `Alt+.`) | Narrow / widen right HUD panel by 4 columns |
+| Drag vertical divider (`┃`) | Resize CLI vs. HUD split width smoothly with the mouse |
 | `Alt+1` .. `Alt+9` | Insert candidate 1..9 directly into `sr_cli` while typing |
-| Left click (CLI pane) | Inspect clicked line/token in YANG X-Ray (auto-opens HUD) |
+| Left click on output text (CLI pane) | Inspect clicked line/token in YANG X-Ray (`Alt+Click` also inspects active prompt; clicking from HUD or on blank space just refocuses CLI) |
 | Left click (HUD item) | Insert candidate into `sr_cli`, inspect schema node, or copy gNMI path |
 | `Backspace` (or click `[← Back]`) | Navigate backward through YANG X-Ray inspection history |
 | `1` / `2` (HUD focused) | Switch HUD mode (`Context` / `YANG X-Ray`) |

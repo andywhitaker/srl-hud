@@ -18,9 +18,10 @@ type themeStyles struct {
 	profile  termenv.Profile
 
 	// Structural
-	dividerIdle    lipgloss.Style
-	dividerFocused lipgloss.Style
-	hudHeader      lipgloss.Style
+	dividerIdle     lipgloss.Style
+	dividerFocused  lipgloss.Style
+	dividerDragging lipgloss.Style
+	hudHeader       lipgloss.Style
 	tabActive      lipgloss.Style
 	tabInactive    lipgloss.Style
 	sectionTitle   lipgloss.Style
@@ -66,6 +67,7 @@ type themeStyles struct {
 	footerBrand     lipgloss.Style
 	footerRunning   lipgloss.Style
 	footerCandidate lipgloss.Style
+	footerState     lipgloss.Style
 	footerDirty     lipgloss.Style
 	footerPath      lipgloss.Style
 	footerOK        lipgloss.Style
@@ -93,6 +95,7 @@ func newThemeStyles(profile termenv.Profile) themeStyles {
 	cGreen := lipgloss.Color("42")
 	cAmber := lipgloss.Color("214")
 	cRed := lipgloss.Color("203")
+	cPurple := lipgloss.Color("141")
 	cText := lipgloss.Color("252")
 	cBright := lipgloss.Color("255")
 	cMuted := lipgloss.Color("244")
@@ -106,9 +109,10 @@ func newThemeStyles(profile termenv.Profile) themeStyles {
 		renderer: r,
 		profile:  profile,
 
-		dividerIdle:    s().Foreground(cBorderIdle),
-		dividerFocused: s().Foreground(cBorderFocus).Bold(true),
-		hudHeader:      s().Foreground(cBright).Background(cBarBg).Bold(true),
+		dividerIdle:     s().Foreground(cBorderIdle),
+		dividerFocused:  s().Foreground(cBorderFocus).Bold(true),
+		dividerDragging: s().Foreground(cAccent).Bold(true),
+		hudHeader:       s().Foreground(cBright).Background(cBarBg).Bold(true),
 		tabActive:      s().Foreground(cBright).Background(cTabActiveBg).Bold(true),
 		tabInactive:    s().Foreground(cMuted).Background(cBarBg),
 		sectionTitle:   s().Foreground(cAccent).Bold(true),
@@ -150,6 +154,7 @@ func newThemeStyles(profile termenv.Profile) themeStyles {
 		footerBrand:     s().Background(cBrandBg).Foreground(cBright).Bold(true),
 		footerRunning:   s().Background(cBarBg).Foreground(cGreen).Bold(true),
 		footerCandidate: s().Background(cBarBg).Foreground(cBlue).Bold(true),
+		footerState:     s().Background(cBarBg).Foreground(cPurple).Bold(true),
 		footerDirty:     s().Background(cBarBg).Foreground(cAmber).Bold(true),
 		footerPath:      s().Background(cBarBg).Foreground(cBright),
 		footerOK:        s().Background(cBarBg).Foreground(cGreen),

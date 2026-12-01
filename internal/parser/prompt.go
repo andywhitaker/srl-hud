@@ -76,6 +76,9 @@ func parseSRLHeader(line string) (srlHeaderInfo, bool) {
 		case model.DatastoreRunning:
 			info.Datastore = model.DatastoreRunning
 			idx++
+		case model.DatastoreState:
+			info.Datastore = model.DatastoreState
+			idx++
 		case model.DatastoreCandidate:
 			info.Datastore = model.DatastoreCandidate
 			idx++

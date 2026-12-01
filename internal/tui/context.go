@@ -739,13 +739,17 @@ func fetchObjectPreviewCmd(provider model.DataProvider, seq uint64, concretePath
 }
 
 func fetchStateValueCmd(provider model.DataProvider, seq uint64, concretePath string) tea.Cmd {
+	return fetchDatastoreValueCmd(provider, seq, concretePath, "")
+}
+
+func fetchDatastoreValueCmd(provider model.DataProvider, seq uint64, concretePath string, datastoreMode string) tea.Cmd {
 	if provider == nil || concretePath == "" {
 		return nil
 	}
 	return func() tea.Msg {
 		ctx, cancel := context.WithTimeout(context.Background(), fetchTimeout)
 		defer cancel()
-		val, err := provider.GetStateValue(ctx, concretePath)
+		val, err := provider.GetDatastoreValue(ctx, concretePath, datastoreMode)
 		return stateValueLoadedMsg{seq: seq, path: concretePath, value: val, err: err}
 	}
 }

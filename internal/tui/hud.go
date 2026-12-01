@@ -693,6 +693,9 @@ func (m *Model) buildOverviewRows(w int) []hudRenderedRow {
 	for _, wl := range wrapText(pathLabel, w) {
 		add(m.styles.pathText.Render(wl), hudHit{})
 	}
+	if modeLine := m.formatDatastoreModeBanner(w); modeLine != "" {
+		add(modeLine, hudHit{})
+	}
 
 	// Realtime gNMI Subscribe Live State Card (Interface or BGP) pinned at top above CHILDREN.
 	if m.liveInterface != nil {
@@ -726,7 +729,11 @@ func (m *Model) buildOverviewRows(w int) []hudRenderedRow {
 	if len(children) > 0 {
 		add("", hudHit{})
 		add(m.styles.subtleRule.Render(strings.Repeat("─", w)), hudHit{})
-		add(m.styles.sectionTitle.Render(fmt.Sprintf("CHILDREN (%d) • Click/Enter X-Ray", len(children))), hudHit{})
+		childHdr := fmt.Sprintf("CHILDREN (%d) • Click/Enter X-Ray", len(children))
+		if m.cliCtx.Datastore == model.DatastoreState {
+			childHdr = fmt.Sprintf("CHILDREN (%d • RO first) • Click/Enter X-Ray", len(children))
+		}
+		add(m.styles.sectionTitle.Render(truncatePlain(childHdr, w)), hudHit{})
 
 		sel := clampIndex(m.selectedIdx, len(children))
 		for i, ch := range children {
@@ -768,13 +775,26 @@ func (m *Model) buildOverviewRows(w int) []hudRenderedRow {
 	add(m.styles.sectionTitle.Render("SESSION STATUS"), hudHit{})
 
 	ds := emptyFallback(m.cliCtx.Datastore, "detecting")
-	if m.cliCtx.CandidateMode != "" {
-		ds += " (" + m.cliCtx.CandidateMode + ")"
+	dsValStyle := m.styles.valueText
+	switch m.cliCtx.Datastore {
+	case model.DatastoreState:
+		ds = "state (RO operational)"
+		dsValStyle = m.styles.badgeState
+	case model.DatastoreRunning:
+		ds = "running (RO config)"
+		dsValStyle = m.styles.badgeConfig
+	case model.DatastoreCandidate:
+		if m.cliCtx.CandidateMode != "" {
+			ds += " (" + m.cliCtx.CandidateMode + ")"
+		}
+		if m.cliCtx.Dirty {
+			ds = "* " + ds + " [uncommitted]"
+			dsValStyle = m.styles.badgeWarn
+		} else {
+			dsValStyle = m.styles.badgeState
+		}
 	}
-	if m.cliCtx.Dirty {
-		ds = "* " + ds + " [uncommitted]"
-	}
-	add(m.styles.keyLabel.Render("Datastore: ")+m.styles.valueText.Render(truncatePlain(ds, max(6, w-11))), hudHit{})
+	add(m.styles.keyLabel.Render("Datastore: ")+dsValStyle.Render(truncatePlain(ds, max(6, w-11))), hudHit{})
 
 	if m.cliCtx.Hostname != "" {
 		add(m.styles.keyLabel.Render("Node:      ")+m.styles.valueText.Render(truncatePlain(m.cliCtx.Hostname, max(6, w-11))), hudHit{})
@@ -803,9 +823,29 @@ func (m *Model) buildOverviewRows(w int) []hudRenderedRow {
 	}
 
 	add("", hudHit{})
-	add(m.styles.muted.Render(truncatePlain("Keys: F2 HUD • F4 Auth • Alt+[/] Width • F5 Refresh", w)), hudHit{})
+	add(m.styles.muted.Render(truncatePlain("Keys: F2 HUD • F4 Auth • Alt+-/= Width • F5 Refresh", w)), hudHit{})
 
 	return rows
+}
+
+func (m *Model) formatDatastoreModeBanner(w int) string {
+	switch m.cliCtx.Datastore {
+	case model.DatastoreState:
+		return formatBadge(m.styles.badgeState, "STATE") + " " +
+			m.styles.muted.Render(truncatePlain("Read-only operational state", max(6, w-8)))
+	case model.DatastoreCandidate:
+		if m.cliCtx.Dirty {
+			return formatBadge(m.styles.badgeWarn, "* CANDIDATE") + " " +
+				m.styles.muted.Render(truncatePlain("Editable • uncommitted edits", max(6, w-14)))
+		}
+		return formatBadge(m.styles.badgeState, "CANDIDATE") + " " +
+			m.styles.muted.Render(truncatePlain("Editable config", max(6, w-12)))
+	case model.DatastoreRunning:
+		return formatBadge(m.styles.badgeConfig, "RUNNING") + " " +
+			m.styles.muted.Render(truncatePlain("Read-only committed config", max(6, w-10)))
+	default:
+		return ""
+	}
 }
 
 // buildXRayRows renders the YANG X-Ray inspector for a clicked CLI line or schema node.
@@ -875,24 +915,33 @@ func (m *Model) buildXRayRows(w int) []hudRenderedRow {
 		add(m.styles.codeText.Render(wl), copyHit)
 	}
 
-	// Clicked value & live operational/running state value.
+	// Clicked value & live operational/running state value (labeled per active datastore mode).
+	valLabel := "Live state:    "
+	switch m.xrayDatastore {
+	case model.DatastoreState:
+		valLabel = "State value:   "
+	case model.DatastoreRunning:
+		valLabel = "Running cfg:   "
+	case model.DatastoreCandidate:
+		valLabel = "Committed cfg: "
+	}
 	if m.xrayTarget != nil && m.xrayTarget.ReferencedValue != "" {
 		add(m.styles.keyLabel.Render("Clicked value: ")+m.styles.valueText.Render(truncatePlain(m.xrayTarget.ReferencedValue, max(6, w-15))), hudHit{})
 	}
 	if m.xrayStateLoading {
-		add(m.styles.keyLabel.Render("Live state:    ")+m.styles.muted.Render("fetching..."), hudHit{})
+		add(m.styles.keyLabel.Render(valLabel)+m.styles.muted.Render("fetching..."), hudHit{})
 	} else if m.xrayStateValue != "" {
 		for idx, wl := range wrapText(m.xrayStateValue, max(6, w-15)) {
-			lbl := "Live state:    "
+			lbl := valLabel
 			if idx > 0 {
 				lbl = "               "
 			}
 			add(m.styles.keyLabel.Render(lbl)+m.styles.badgeConfig.Render(wl), hudHit{})
 		}
 	} else if m.xrayStateErr != nil && m.dataConnected() {
-		add(m.styles.keyLabel.Render("Live state:    ")+m.styles.muted.Render(truncatePlain("n/a ("+m.xrayStateErr.Error()+")", max(6, w-15))), hudHit{})
+		add(m.styles.keyLabel.Render(valLabel)+m.styles.muted.Render(truncatePlain("n/a ("+m.xrayStateErr.Error()+")", max(6, w-15))), hudHit{})
 	} else if !m.dataConnected() {
-		add(m.styles.keyLabel.Render("Live state:    ")+m.styles.badgeWarn.Render("YANG-only"), hudHit{})
+		add(m.styles.keyLabel.Render(valLabel)+m.styles.badgeWarn.Render("YANG-only"), hudHit{})
 	}
 
 	// YANG Description.
@@ -1065,6 +1114,9 @@ func (m *Model) renderFooter(width int) string {
 	case model.DatastoreRunning:
 		dsPlain = "running"
 		dsStyle = m.styles.footerRunning
+	case model.DatastoreState:
+		dsPlain = "state"
+		dsStyle = m.styles.footerState
 	default:
 		if m.cliCtx.Mode == model.CLIModeBash {
 			dsPlain = "bash"
@@ -1095,7 +1147,7 @@ func (m *Model) renderFooter(width int) string {
 	}
 
 	// Right-side hints (adaptively shortened for narrow terminals).
-	hintsPlain := " F2 HUD • F4 Auth • Alt+[/] Width • Click Inspect "
+	hintsPlain := " F2 HUD • F4 Auth • Alt+-/= Width • Click Inspect "
 	if width < 112 {
 		hintsPlain = " F2 HUD • F4 Auth • Click Inspect "
 	}

@@ -36,7 +36,7 @@ func newMockSchema() *mockSchemaIndex {
 			Path: "/interface", Name: "interface", Module: "srl_nokia-interfaces",
 			Kind: model.NodeKindList, Config: true, Keys: []string{"name"},
 			Description: "List of physical and logical interfaces on the SR Linux node.",
-			Children:    []string{"/interface/name", "/interface/admin-state", "/interface/subinterface"},
+			Children:    []string{"/interface/name", "/interface/admin-state", "/interface/description", "/interface/oper-state", "/interface/subinterface"},
 		},
 		"/interface/name": {
 			Path: "/interface/name", Name: "name", Module: "srl_nokia-interfaces",
@@ -48,6 +48,17 @@ func newMockSchema() *mockSchemaIndex {
 			Kind: model.NodeKindLeaf, Config: true, DataType: "enumeration",
 			Enums: []string{"enable", "disable"}, Default: "enable",
 			Description: "Configurable administrative state of the interface.",
+		},
+		"/interface/description": {
+			Path: "/interface/description", Name: "description", Module: "srl_nokia-interfaces",
+			Kind: model.NodeKindLeaf, Config: true, DataType: "string",
+			Description: "A user-configured description of the interface.",
+		},
+		"/interface/oper-state": {
+			Path: "/interface/oper-state", Name: "oper-state", Module: "srl_nokia-interfaces",
+			Kind: model.NodeKindLeaf, Config: false, DataType: "enumeration",
+			Enums: []string{"up", "down"},
+			Description: "The operational state of the interface.",
 		},
 		"/interface/subinterface": {
 			Path: "/interface/subinterface", Name: "subinterface", Module: "srl_nokia-interfaces",
@@ -231,6 +242,7 @@ type mockDataProvider struct {
 
 	lastLeafRefTarget string
 	lastScopeKeys     map[string]string
+	lastDatastoreMode string
 	previewCalls      []string
 	watchFn           func(ctx context.Context, target model.WatchTarget) (<-chan model.LiveUpdate, error)
 	closed            bool
@@ -495,8 +507,13 @@ func (d *mockDataProvider) GetObjectPreview(ctx context.Context, concretePath st
 }
 
 func (d *mockDataProvider) GetStateValue(ctx context.Context, concretePath string) (string, error) {
+	return d.GetDatastoreValue(ctx, concretePath, "")
+}
+
+func (d *mockDataProvider) GetDatastoreValue(ctx context.Context, concretePath string, datastoreMode string) (string, error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	d.lastDatastoreMode = datastoreMode
 	if v, ok := d.stateValues[concretePath]; ok {
 		return v, nil
 	}
@@ -1891,10 +1908,159 @@ func TestSoftWrappedMidTokenContextAndFooter(t *testing.T) {
 		t.Fatalf("expected intact 192.168.100.2 in footer breadcrumb, got: %q", footerLine)
 	}
 
-	// Verify left-pane click on the wrapped continuation row resolves intact 192.168.100.2!
-	_, cmd := m.Update(tea.MouseMsg{X: 2, Y: 1, Button: tea.MouseButtonLeft, Action: tea.MouseActionPress})
+	// Verify Alt+Click on the active wrapped prompt header row resolves intact 192.168.100.2!
+	_, cmd := m.Update(tea.MouseMsg{X: 2, Y: 1, Alt: true, Button: tea.MouseButtonLeft, Action: tea.MouseActionPress})
 	runCmd(m, cmd)
 	if m.XRayTarget() == nil || !strings.Contains(m.XRayTarget().ReconstructedPath, "192.168.100.2") {
 		t.Fatalf("expected ResolveClickedLineWithWidth to preserve 192.168.100.2, got %+v", m.XRayTarget())
+	}
+}
+
+func TestTerminalSafeResizeShortcutsAndDividerGrip(t *testing.T) {
+	m, err := NewModel(Config{
+		Schema:         newMockSchema(),
+		Data:           newMockDataProvider(),
+		InitialHUDOpen: true,
+		ColorMode:      "256",
+	})
+	if err != nil {
+		t.Fatalf("NewModel: %v", err)
+	}
+	m.Update(tea.WindowSizeMsg{Width: 140, Height: 40})
+	initRight := m.Layout().RightW
+
+	// Alt+= widens right HUD by +4 cols; Alt+- narrows it back by -4 cols.
+	m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'='}, Alt: true})
+	if m.Layout().RightW != initRight+4 {
+		t.Fatalf("Alt+= RightW = %d, want %d", m.Layout().RightW, initRight+4)
+	}
+	m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'-'}, Alt: true})
+	if m.Layout().RightW != initRight {
+		t.Fatalf("Alt+- RightW = %d, want %d", m.Layout().RightW, initRight)
+	}
+
+	// Alt+, widens right HUD (+4) and Alt+. narrows it (-4).
+	m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{','}, Alt: true})
+	if m.Layout().RightW != initRight+4 {
+		t.Fatalf("Alt+, RightW = %d, want %d", m.Layout().RightW, initRight+4)
+	}
+	m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'.'}, Alt: true})
+	if m.Layout().RightW != initRight {
+		t.Fatalf("Alt+. RightW = %d, want %d", m.Layout().RightW, initRight)
+	}
+
+	// Verify subtle center drag grip '┃' renders on the divider.
+	if !strings.Contains(m.View(), "┃") {
+		t.Fatalf("expected draggable divider grip glyph '┃' in rendered view")
+	}
+}
+
+func TestRefocusSafeLeftPaneClick(t *testing.T) {
+	m, err := NewModel(Config{
+		Schema:         newMockSchema(),
+		Data:           newMockDataProvider(),
+		InitialHUDOpen: true,
+		ColorMode:      "256",
+	})
+	if err != nil {
+		t.Fatalf("NewModel: %v", err)
+	}
+	m.Update(tea.WindowSizeMsg{Width: 140, Height: 30})
+	m.FeedVTOutput([]byte(
+		"--{ running }--[ / ]--\r\n" +
+			"A:root@leaf1# info interface ethernet-1/1\r\n" +
+			"    description \"Uplink to spine1\"\r\n" +
+			"--{ running }--[ / ]--\r\n" +
+			"A:root@leaf1# ",
+	))
+	runCmd(m, m.EvaluateContextNow())
+
+	// 1. Focus HUD, then click back on output text in left pane -> ONLY refocuses CLI, stays on Context tab!
+	m.Update(tea.KeyMsg{Type: tea.KeyCtrlCloseBracket})
+	if m.Focus() != FocusHUD {
+		t.Fatalf("expected FocusHUD")
+	}
+	_, cmd := m.Update(tea.MouseMsg{X: 8, Y: 2, Button: tea.MouseButtonLeft, Action: tea.MouseActionPress})
+	runCmd(m, cmd)
+	if m.Focus() != FocusCLI {
+		t.Fatalf("expected click back to restore FocusCLI")
+	}
+	if m.ActiveTab() != HUDTabContext {
+		t.Fatalf("refocusing CLI from HUD should NOT switch to X-Ray, got tab=%v", m.ActiveTab())
+	}
+
+	// 2. Clicking blank margin to the right of text on row 2 should NOT trigger X-Ray.
+	_, cmd = m.Update(tea.MouseMsg{X: 60, Y: 2, Button: tea.MouseButtonLeft, Action: tea.MouseActionPress})
+	runCmd(m, cmd)
+	if m.ActiveTab() != HUDTabContext {
+		t.Fatalf("clicking empty margin past text should NOT switch to X-Ray, got tab=%v", m.ActiveTab())
+	}
+
+	// 3. Clicking the active live prompt row (row 4) or its header (row 3) should NOT trigger X-Ray.
+	_, cmd = m.Update(tea.MouseMsg{X: 5, Y: 4, Button: tea.MouseButtonLeft, Action: tea.MouseActionPress})
+	runCmd(m, cmd)
+	if m.ActiveTab() != HUDTabContext {
+		t.Fatalf("clicking active prompt row should NOT switch to X-Ray, got tab=%v", m.ActiveTab())
+	}
+
+	// 4. Clicking directly on output text ("description") while already in FocusCLI DOES open X-Ray!
+	_, cmd = m.Update(tea.MouseMsg{X: 8, Y: 2, Button: tea.MouseButtonLeft, Action: tea.MouseActionPress})
+	runCmd(m, cmd)
+	if m.ActiveTab() != HUDTabXRay {
+		t.Fatalf("expected direct click on output text to open X-Ray, got tab=%v", m.ActiveTab())
+	}
+}
+
+func TestDatastoreModeAwarenessStateRunningCandidate(t *testing.T) {
+	dp := newMockDataProvider()
+	dp.stateValues["/interface[name=ethernet-1/1]/description"] = "Uplink to spine1"
+
+	m, err := NewModel(Config{
+		Schema:         newMockSchema(),
+		Data:           dp,
+		InitialHUDOpen: true,
+		ColorMode:      "256",
+	})
+	if err != nil {
+		t.Fatalf("NewModel: %v", err)
+	}
+	m.Update(tea.WindowSizeMsg{Width: 140, Height: 30})
+
+	// State mode: parses DatastoreState, renders [STATE] banner & footer badge, sorts RO children first.
+	m.FeedVTOutput([]byte(
+		"--{ state }--[ interface ethernet-1/1 ]--\r\n" +
+			"A:root@leaf1# info\r\n" +
+			"    description \"Uplink to spine1\"\r\n" +
+			"--{ state }--[ interface ethernet-1/1 ]--\r\n" +
+			"A:root@leaf1# ",
+	))
+	runCmd(m, m.EvaluateContextNow())
+
+	if m.CLIContext().Datastore != model.DatastoreState {
+		t.Fatalf("expected Datastore=%q, got %q", model.DatastoreState, m.CLIContext().Datastore)
+	}
+	children := m.visibleOverviewChildren()
+	if len(children) < 2 || children[0].Config {
+		t.Fatalf("expected RO state child sorted first in state mode, got %+v", children)
+	}
+	view := parser.StripANSI(m.View())
+	for _, want := range []string{"[STATE]", "RO first", "state (RO operational)"} {
+		if !strings.Contains(view, want) {
+			t.Errorf("state mode view missing %q:\n%s", want, view)
+		}
+	}
+
+	// Clicking output in state mode passes DatastoreState to GetDatastoreValue and labels "State value:".
+	_, cmd := m.Update(tea.MouseMsg{X: 8, Y: 2, Button: tea.MouseButtonLeft, Action: tea.MouseActionPress})
+	runCmd(m, cmd)
+	dp.mu.Lock()
+	gotMode := dp.lastDatastoreMode
+	dp.mu.Unlock()
+	if gotMode != model.DatastoreState {
+		t.Fatalf("GetDatastoreValue datastoreMode = %q, want %q", gotMode, model.DatastoreState)
+	}
+	xrayView := parser.StripANSI(m.View())
+	if !strings.Contains(xrayView, "State value:") {
+		t.Fatalf("expected X-Ray in state mode to label 'State value:', got:\n%s", xrayView)
 	}
 }

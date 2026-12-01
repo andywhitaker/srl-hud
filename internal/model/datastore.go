@@ -214,6 +214,10 @@ type DataProvider interface {
 	// or CLI concrete path) and returns its formatted value.
 	GetStateValue(ctx context.Context, concretePath string) (string, error)
 
+	// GetDatastoreValue queries a concrete path prioritizing the gNMI DataType appropriate
+	// for the active SR Linux CLI datastore mode ("state", "running", or "candidate").
+	GetDatastoreValue(ctx context.Context, concretePath string, datastoreMode string) (string, error)
+
 	// Watch starts a realtime gNMI Subscribe stream for the requested target and returns a
 	// channel of latest state snapshots. Canceling ctx closes the channel cleanly.
 	Watch(ctx context.Context, target WatchTarget) (<-chan LiveUpdate, error)

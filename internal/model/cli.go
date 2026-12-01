@@ -14,6 +14,7 @@ const (
 const (
 	DatastoreRunning   = "running"
 	DatastoreCandidate = "candidate"
+	DatastoreState     = "state"
 
 	CandidateShared  = "shared"
 	CandidatePrivate = "private"
@@ -21,7 +22,7 @@ const (
 
 // CLIContext captures the parsed SR Linux CLI state from the current PTY screen.
 type CLIContext struct {
-	// Datastore is "running", "candidate", or "" if unknown/bash.
+	// Datastore is "running", "candidate", "state", or "" if unknown/bash.
 	Datastore string
 
 	// CandidateMode is "shared", "private", or "" when not in candidate mode.

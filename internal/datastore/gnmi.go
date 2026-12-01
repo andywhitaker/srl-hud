@@ -1021,12 +1021,40 @@ func objectMatchesKeys(obj map[string]any, keys map[string]string) bool {
 // or space-delimited CLI path) into a gNMI GetRequest and returns a concise human-readable value.
 // It tries STATE first, then falls back to CONFIG and ALL.
 func (p *GNMIProvider) GetStateValue(ctx context.Context, concretePath string) (string, error) {
+	return p.getValueWithOrder(ctx, concretePath, "state", []gnmi.GetRequest_DataType{
+		gnmi.GetRequest_STATE,
+		gnmi.GetRequest_CONFIG,
+		gnmi.GetRequest_ALL,
+	})
+}
+
+// GetDatastoreValue queries concretePath using the gNMI DataType preference matching the active
+// SR Linux CLI datastore mode ("state", "running", or "candidate").
+func (p *GNMIProvider) GetDatastoreValue(ctx context.Context, concretePath string, datastoreMode string) (string, error) {
+	switch datastoreMode {
+	case model.DatastoreState:
+		return p.getValueWithOrder(ctx, concretePath, "ds:state", []gnmi.GetRequest_DataType{
+			gnmi.GetRequest_STATE,
+			gnmi.GetRequest_ALL,
+		})
+	case model.DatastoreRunning, model.DatastoreCandidate:
+		return p.getValueWithOrder(ctx, concretePath, "ds:"+datastoreMode, []gnmi.GetRequest_DataType{
+			gnmi.GetRequest_CONFIG,
+			gnmi.GetRequest_STATE,
+			gnmi.GetRequest_ALL,
+		})
+	default:
+		return p.GetStateValue(ctx, concretePath)
+	}
+}
+
+func (p *GNMIProvider) getValueWithOrder(ctx context.Context, concretePath, cachePrefix string, dataTypes []gnmi.GetRequest_DataType) (string, error) {
 	concretePath = strings.TrimSpace(concretePath)
 	if concretePath == "" {
 		return "", fmt.Errorf("empty concrete path")
 	}
 
-	cacheKey := "state:" + concretePath
+	cacheKey := cachePrefix + ":" + concretePath
 	if cached, ok := p.cache.get(cacheKey); ok {
 		return cached.(string), nil
 	}
@@ -1034,12 +1062,6 @@ func (p *GNMIProvider) GetStateValue(ctx context.Context, concretePath string) (
 	gnmiPath, err := parseGNMIPath(concretePath)
 	if err != nil {
 		return "", err
-	}
-
-	dataTypes := []gnmi.GetRequest_DataType{
-		gnmi.GetRequest_STATE,
-		gnmi.GetRequest_CONFIG,
-		gnmi.GetRequest_ALL,
 	}
 
 	var lastErr error
