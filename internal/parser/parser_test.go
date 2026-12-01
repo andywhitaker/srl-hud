@@ -1303,3 +1303,34 @@ func TestResolveClickedLine_QuestionMarkHelpOutput(t *testing.T) {
 		}
 	}
 }
+
+func TestNormalizeKeyedListConsumesKeyMatchingChildName(t *testing.T) {
+	sc := newMockSchema()
+	sc.nodes["/interface/ethernet"] = &model.SchemaNode{
+		Path: "/interface/ethernet", Name: "ethernet", Kind: model.NodeKindContainer, Config: true,
+	}
+
+	// Typing "interface ethernet" on the way to "interface ethernet-1/1" MUST keep SchemaPath="/interface"
+	// with KeyValues["interface"]="ethernet" instead of falsely jumping into child container "/interface/ethernet".
+	norm := NormalizeSegmentsToSchema([]string{"interface", "ethernet"}, sc)
+	if norm.SchemaPath != "/interface" || norm.KeyValues["interface"] != "ethernet" {
+		t.Fatalf("NormalizeSegmentsToSchema([interface, ethernet]) = %+v, want SchemaPath=/interface KeyValues[interface]=ethernet", norm)
+	}
+
+	// Once the interface key is supplied ("interface ethernet-1/1 ethernet"), "ethernet" resolves to the child container!
+	normChild := NormalizeSegmentsToSchema([]string{"interface", "ethernet-1/1", "ethernet"}, sc)
+	if normChild.SchemaPath != "/interface/ethernet" || normChild.KeyValues["interface"] != "ethernet-1/1" {
+		t.Fatalf("NormalizeSegmentsToSchema([interface, ethernet-1/1, ethernet]) = %+v, want SchemaPath=/interface/ethernet KeyValues[interface]=ethernet-1/1", normChild)
+	}
+
+	// Same universal rule for any other keyed YANG list whose key collides with a child node name:
+	// e.g. "routing-policy policy statement" or "network-instance interface".
+	polNorm := NormalizeSegmentsToSchema([]string{"routing-policy", "policy", "statement"}, sc)
+	if polNorm.SchemaPath != "/routing-policy/policy" || polNorm.KeyValues["policy"] != "statement" {
+		t.Fatalf("NormalizeSegmentsToSchema([routing-policy, policy, statement]) = %+v, want SchemaPath=/routing-policy/policy KeyValues[policy]=statement", polNorm)
+	}
+	niNorm := NormalizeSegmentsToSchema([]string{"network-instance", "interface"}, sc)
+	if niNorm.SchemaPath != "/network-instance" || niNorm.KeyValues["network-instance"] != "interface" {
+		t.Fatalf("NormalizeSegmentsToSchema([network-instance, interface]) = %+v, want SchemaPath=/network-instance KeyValues[network-instance]=interface", niNorm)
+	}
+}

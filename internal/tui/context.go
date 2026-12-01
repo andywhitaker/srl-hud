@@ -563,25 +563,25 @@ func buildGNMIPath(concreteSegments []string, schema model.SchemaIndex) string {
 
 		if node != nil && node.IsList() && len(node.Keys) > 0 {
 			if i < len(concreteSegments) {
-				// Avoid consuming a child schema keyword as a key value.
+				// Keyed YANG lists in concrete SR Linux CLI paths always carry their positional
+				// primary key immediately after the list name (even if the partial or full key
+				// matches a child container name such as "ethernet" or "lag").
 				nextSeg := concreteSegments[i]
-				if _, isChild := schema.Lookup(candidate + "/" + nextSeg); !isChild {
-					var preds []string
-					preds = append(preds, node.Keys[0]+"="+nextSeg)
-					i++
-					if len(node.Keys) > 1 {
-						secKeys := make(map[string]bool, len(node.Keys)-1)
-						for _, k := range node.Keys[1:] {
-							secKeys[k] = true
-						}
-						for i+1 < len(concreteSegments) && secKeys[concreteSegments[i]] {
-							preds = append(preds, concreteSegments[i]+"="+concreteSegments[i+1])
-							i += 2
-						}
+				var preds []string
+				preds = append(preds, node.Keys[0]+"="+nextSeg)
+				i++
+				if len(node.Keys) > 1 {
+					secKeys := make(map[string]bool, len(node.Keys)-1)
+					for _, k := range node.Keys[1:] {
+						secKeys[k] = true
 					}
-					out = append(out, seg+"["+strings.Join(preds, "][")+"]")
-					continue
+					for i+1 < len(concreteSegments) && secKeys[concreteSegments[i]] {
+						preds = append(preds, concreteSegments[i]+"="+concreteSegments[i+1])
+						i += 2
+					}
 				}
+				out = append(out, seg+"["+strings.Join(preds, "][")+"]")
+				continue
 			}
 			out = append(out, seg)
 			continue

@@ -2762,3 +2762,50 @@ func TestFixedBottomLiveDockZeroVerticalShiftAndToggle(t *testing.T) {
 		t.Fatalf("expected clicking collapsed Live Dock bar to re-expand it")
 	}
 }
+
+func TestTypingListKeyMatchingChildContainerStaysInAssist(t *testing.T) {
+	sc := newMockSchema()
+	sc.nodes["/interface/ethernet"] = &model.SchemaNode{
+		Path: "/interface/ethernet", Name: "ethernet", Kind: model.NodeKindContainer, Config: true,
+	}
+
+	// 1. Typing "interface ethernet" (no trailing space) while completing "ethernet-1/1"
+	//    MUST stay in list-key assist with FilterToken="ethernet" (NOT jump to /interface/ethernet overview!).
+	resTyping := resolveActiveContext(model.CLIContext{
+		Datastore:     model.DatastoreCandidate,
+		ActivePath:    []string{"interface", "ethernet"},
+		Tokens:        []string{"interface", "ethernet"},
+		CurrentToken:  "ethernet",
+		TrailingSpace: false,
+	}, sc)
+	if resTyping.SchemaPath != "/interface" || resTyping.ViewKind != HUDViewGenericLeafRef || !resTyping.IsListKeyLookup {
+		t.Fatalf("typing 'interface ethernet' dropped out of interface list assist: %+v", resTyping)
+	}
+	if resTyping.LeafRefTarget != "/interface/name" || resTyping.FilterToken != "ethernet" {
+		t.Fatalf("expected target=/interface/name filter=ethernet, got target=%q filter=%q", resTyping.LeafRefTarget, resTyping.FilterToken)
+	}
+
+	// 2. Typing "interface ethernet-1/1 " (with trailing space) completes the key and shows /interface[name=ethernet-1/1] overview.
+	resDone := resolveActiveContext(model.CLIContext{
+		Datastore:     model.DatastoreCandidate,
+		ActivePath:    []string{"interface", "ethernet-1/1"},
+		Tokens:        []string{"interface", "ethernet-1/1"},
+		CurrentToken:  "",
+		TrailingSpace: true,
+	}, sc)
+	if resDone.ViewKind != HUDViewOverview || resDone.GNMIPath != "/interface[name=ethernet-1/1]" {
+		t.Fatalf("expected completed key to show overview for /interface[name=ethernet-1/1], got %+v", resDone)
+	}
+
+	// 3. Same universal fix for other lists: typing "routing-policy policy statement" stays in policy assist!
+	resPol := resolveActiveContext(model.CLIContext{
+		Datastore:     model.DatastoreCandidate,
+		ActivePath:    []string{"routing-policy", "policy", "statement"},
+		Tokens:        []string{"routing-policy", "policy", "statement"},
+		CurrentToken:  "statement",
+		TrailingSpace: false,
+	}, sc)
+	if resPol.SchemaPath != "/routing-policy/policy" || resPol.ViewKind != HUDViewPolicyLeafRef || resPol.FilterToken != "statement" {
+		t.Fatalf("typing 'routing-policy policy statement' dropped out of policy assist: %+v", resPol)
+	}
+}

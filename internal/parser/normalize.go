@@ -158,31 +158,29 @@ func normalizeTokens(tokens []Token, schema model.SchemaIndex, blockOnly bool) N
 
 				switch node.Kind {
 				case model.NodeKindList:
-					// Consume positional primary key (if present and not structural).
-					if i < len(tokens) && !isStructuralDelimiter(tokens[i]) {
-						// Check if next token is actually a child schema node rather than a key value
-						// (handles already-normalized paths like "/interface/subinterface").
-						nextSeg := tokens[i].Text
-						childPath := candidatePath + "/" + nextSeg
-						if _, isChild := schema.Lookup(childPath); !isChild || !looksLikeSchemaKeyword(nextSeg) {
-							keyVal := nextSeg
-							concreteParts = append(concreteParts, keyVal)
-							res.KeyValues[seg] = keyVal
-							i++
+					// In SR Linux CLI grammar, a keyed YANG list ALWAYS takes its positional
+					// primary key immediately after the list name (even if the partial or full
+					// key text happens to match a child container name, e.g. typing
+					// "interface ethernet" on the way to "interface ethernet-1/1", or
+					// "interface lag" on the way to "interface lag1").
+					if len(node.Keys) > 0 && i < len(tokens) && !isStructuralDelimiter(tokens[i]) {
+						keyVal := tokens[i].Text
+						concreteParts = append(concreteParts, keyVal)
+						res.KeyValues[seg] = keyVal
+						i++
 
-							// For multi-key lists, consume subsequent named keys ("<keyName> <keyVal>").
-							if len(node.Keys) > 1 {
-								secondaryKeys := make(map[string]bool, len(node.Keys)-1)
-								for _, k := range node.Keys[1:] {
-									secondaryKeys[k] = true
-								}
-								for i+1 < len(tokens) && !tokens[i].Quoted && secondaryKeys[tokens[i].Text] {
-									kName := tokens[i].Text
-									kVal := tokens[i+1].Text
-									concreteParts = append(concreteParts, kName, kVal)
-									res.KeyValues[kName] = kVal
-									i += 2
-								}
+						// For multi-key lists, consume subsequent named keys ("<keyName> <keyVal>").
+						if len(node.Keys) > 1 {
+							secondaryKeys := make(map[string]bool, len(node.Keys)-1)
+							for _, k := range node.Keys[1:] {
+								secondaryKeys[k] = true
+							}
+							for i+1 < len(tokens) && !tokens[i].Quoted && secondaryKeys[tokens[i].Text] {
+								kName := tokens[i].Text
+								kVal := tokens[i+1].Text
+								concreteParts = append(concreteParts, kName, kVal)
+								res.KeyValues[kName] = kVal
+								i += 2
 							}
 						}
 					}
