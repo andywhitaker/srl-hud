@@ -142,7 +142,7 @@ func newThemeStyles(profile termenv.Profile) themeStyles {
 		badgeState:          s().Foreground(cBlue).Bold(true),
 		childConfigured:     s().Foreground(cBright),
 		childConfiguredIcon: s().Foreground(cAccent).Underline(true),
-		childUnconfigured:   s().Foreground(lipgloss.Color("249")),
+		childUnconfigured:   s().Foreground(lipgloss.Color("250")),
 		badgeWarn:     s().Foreground(cAmber).Bold(true),
 		badgeAccept:   s().Foreground(cGreen).Bold(true),
 		badgeReject:   s().Foreground(cRed).Bold(true),
