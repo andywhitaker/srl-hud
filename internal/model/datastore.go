@@ -5,6 +5,11 @@ import (
 	"time"
 )
 
+// ScopeKeyDatastore is an internal reserved key in scopeKeys carrying the active
+// SR Linux CLI datastore mode ("running", "candidate", "state") into DataProvider
+// queries without being treated as a YANG list key or shown in UI scope labels.
+const ScopeKeyDatastore = "@datastore"
+
 // InterfaceInfo summarizes a top-level SR Linux interface and its subinterfaces.
 type InterfaceInfo struct {
 	Name          string
@@ -13,6 +18,7 @@ type InterfaceInfo struct {
 	Description   string
 	MTU           int
 	Speed         string
+	Configured    bool
 	Subinterfaces []SubinterfaceInfo
 }
 
@@ -38,7 +44,8 @@ type SubinterfaceInfo struct {
 	// or "" if the subinterface is currently unbound.
 	NetworkInstance string
 
-	MTU int
+	MTU        int
+	Configured bool
 }
 
 // RoutingPolicyInfo summarizes an SR Linux /routing-policy/policy entry.

@@ -411,14 +411,16 @@ func cloneScopeKeys(in map[string]string) map[string]string {
 	return out
 }
 
-// formatScopeKey renders scopeKeys deterministically as "k1=v1,k2=v2" for cache keys and UI display.
+// formatScopeKey renders user-visible YANG ancestor scopeKeys deterministically as "k1=v1,k2=v2"
+// for UI display, skipping internal '@'-prefixed metadata keys such as "@datastore".
 func formatScopeKey(scopeKeys map[string]string) string {
 	if len(scopeKeys) == 0 {
 		return ""
 	}
 	keys := make([]string, 0, len(scopeKeys))
 	for k, v := range scopeKeys {
-		if strings.TrimSpace(k) != "" && strings.TrimSpace(v) != "" {
+		k = strings.TrimSpace(k)
+		if k != "" && !strings.HasPrefix(k, "@") && strings.TrimSpace(v) != "" {
 			keys = append(keys, k)
 		}
 	}

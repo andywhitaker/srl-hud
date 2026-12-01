@@ -1470,8 +1470,17 @@ func (m *Model) fetchContextDataCmd(force bool) tea.Cmd {
 
 	case HUDViewGenericLeafRef:
 		target := m.resolved.LeafRefTarget
-		scopeKeys := m.resolved.ScopeKeys
+		scopeKeys := cloneScopeKeys(m.resolved.ScopeKeys)
+		if m.cliCtx.Datastore != "" {
+			if scopeKeys == nil {
+				scopeKeys = make(map[string]string, 1)
+			}
+			scopeKeys[model.ScopeKeyDatastore] = m.cliCtx.Datastore
+		}
 		cacheKey := makeGenericLeafRefCacheKey(target, scopeKeys)
+		if m.cliCtx.Datastore != "" {
+			cacheKey += "|ds=" + m.cliCtx.Datastore
+		}
 		if target != "" {
 			keyChanged := m.genericCacheKey != cacheKey
 			stale := now.Sub(m.genericFetchedAt) > dataCacheTTL

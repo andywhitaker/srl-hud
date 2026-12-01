@@ -186,6 +186,38 @@ func (p *GNMIProvider) ListInterfaces(ctx context.Context) ([]model.InterfaceInf
 	}
 
 	ifaces := parseInterfacesResponse(ifResp, bindings)
+
+	// Query CONFIG-only /interface to distinguish actually configured interfaces & subinterfaces
+	// from unconfigured hardware ports present only in operational state (e.g. ethernet-1/13).
+	cfgResp, cfgErr := p.gnmiGet(ctx, []*gnmi.Path{ifPath}, gnmi.GetRequest_CONFIG)
+	if cfgErr == nil && cfgResp != nil {
+		cfgIfaces := parseInterfacesResponse(cfgResp, nil)
+		cfgIfSet := make(map[string]bool, len(cfgIfaces))
+		cfgSubSet := make(map[string]bool)
+		for _, ci := range cfgIfaces {
+			cfgIfSet[ci.Name] = true
+			for _, cs := range ci.Subinterfaces {
+				cfgSubSet[cs.Name] = true
+			}
+		}
+		for i := range ifaces {
+			ifaces[i].Configured = cfgIfSet[ifaces[i].Name]
+			for j := range ifaces[i].Subinterfaces {
+				ifaces[i].Subinterfaces[j].Configured = cfgSubSet[ifaces[i].Subinterfaces[j].Name]
+			}
+		}
+	} else if isNotFoundLike(cfgErr) {
+		// No interfaces configured at all -> Configured stays false on all state ports.
+	} else {
+		// Server/mock didn't support GetRequest_CONFIG -> assume returned interfaces are configured.
+		for i := range ifaces {
+			ifaces[i].Configured = true
+			for j := range ifaces[i].Subinterfaces {
+				ifaces[i].Subinterfaces[j].Configured = true
+			}
+		}
+	}
+
 	p.cache.set(cacheKey, cloneInterfaces(ifaces))
 	return ifaces, nil
 }
@@ -352,7 +384,7 @@ func (p *GNMIProvider) QueryLeafRefTargetsScoped(ctx context.Context, targetPath
 	case "/interface/subinterface/index":
 		candidates, err = p.leafRefSubinterfaces(ctx, scopeKeys, true)
 	case "/interface/name":
-		candidates, err = p.leafRefInterfaces(ctx)
+		candidates, err = p.leafRefInterfaces(ctx, scopeKeys)
 	case "/routing-policy/policy/name":
 		candidates, err = p.leafRefRoutingPolicies(ctx)
 	case "/routing-policy/prefix-set/name":
@@ -401,6 +433,7 @@ func (p *GNMIProvider) leafRefSubinterfaces(ctx context.Context, scopeKeys map[s
 	}
 
 	wantIface := strings.TrimSpace(scopeKeys["interface"])
+	dsMode := strings.TrimSpace(scopeKeys[model.ScopeKeyDatastore])
 
 	var out []model.LeafRefCandidate
 	for _, iface := range ifaces {
@@ -408,6 +441,9 @@ func (p *GNMIProvider) leafRefSubinterfaces(ctx context.Context, scopeKeys map[s
 			continue
 		}
 		for _, sub := range iface.Subinterfaces {
+			if indexOnly && dsMode == model.DatastoreRunning && !sub.Configured {
+				continue
+			}
 			var ips []string
 			ips = append(ips, sub.IPv4Addrs...)
 			ips = append(ips, sub.IPv6Addrs...)
@@ -495,14 +531,33 @@ func (p *GNMIProvider) leafRefSubinterfaces(ctx context.Context, scopeKeys map[s
 	return out, nil
 }
 
-func (p *GNMIProvider) leafRefInterfaces(ctx context.Context) ([]model.LeafRefCandidate, error) {
+func (p *GNMIProvider) leafRefInterfaces(ctx context.Context, scopeKeys map[string]string) ([]model.LeafRefCandidate, error) {
 	ifaces, err := p.ListInterfaces(ctx)
 	if err != nil {
 		return nil, err
 	}
 
+	dsMode := strings.TrimSpace(scopeKeys[model.ScopeKeyDatastore])
+
+	// In candidate mode, sort already-configured interfaces ahead of unconfigured hardware ports.
+	if dsMode == model.DatastoreCandidate {
+		sorted := make([]model.InterfaceInfo, len(ifaces))
+		copy(sorted, ifaces)
+		sort.SliceStable(sorted, func(i, j int) bool {
+			if sorted[i].Configured != sorted[j].Configured {
+				return sorted[i].Configured
+			}
+			return naturalLess(sorted[i].Name, sorted[j].Name)
+		})
+		ifaces = sorted
+	}
+
 	out := make([]model.LeafRefCandidate, 0, len(ifaces))
 	for _, iface := range ifaces {
+		// In running config mode, ONLY already-configured interfaces exist and can be entered!
+		if dsMode == model.DatastoreRunning && !iface.Configured {
+			continue
+		}
 		summary := iface.Description
 		if summary == "" && iface.Speed != "" {
 			summary = iface.Speed
@@ -520,7 +575,9 @@ func (p *GNMIProvider) leafRefInterfaces(ctx context.Context) ([]model.LeafRefCa
 		details = append(details, fmt.Sprintf("subifs=%d", len(iface.Subinterfaces)))
 
 		tag := iface.OperState
-		if tag == "" {
+		if !iface.Configured && dsMode == model.DatastoreCandidate {
+			tag = "unconfigured"
+		} else if tag == "" {
 			tag = iface.AdminState
 		}
 
@@ -726,14 +783,31 @@ func (p *GNMIProvider) leafRefGeneric(ctx context.Context, normTargetPath string
 	gnmiParentPath := buildScopedParentPath(parentPathStr, scopeKeys)
 	boundScope := extractBoundAncestors(gnmiParentPath)
 
+	dsMode := strings.TrimSpace(scopeKeys[model.ScopeKeyDatastore])
 	usedAll := false
-	resp, err := p.gnmiGet(ctx, []*gnmi.Path{gnmiParentPath}, gnmi.GetRequest_CONFIG)
+	reqType := gnmi.GetRequest_CONFIG
+	if dsMode == model.DatastoreState {
+		reqType = gnmi.GetRequest_ALL
+		usedAll = true
+	}
+
+	resp, err := p.gnmiGet(ctx, []*gnmi.Path{gnmiParentPath}, reqType)
 	if err != nil {
 		if isAuthError(err) {
 			return nil, err
 		}
-		usedAll = true
-		resp, err = p.gnmiGet(ctx, []*gnmi.Path{gnmiParentPath}, gnmi.GetRequest_ALL)
+		// In running mode, NEVER fall back to GetRequest_ALL — state-only objects do not exist
+		// in running config and cannot be entered there.
+		if dsMode == model.DatastoreRunning {
+			if isNotFoundLike(err) {
+				return []model.LeafRefCandidate{}, nil
+			}
+			return nil, err
+		}
+		if !usedAll {
+			usedAll = true
+			resp, err = p.gnmiGet(ctx, []*gnmi.Path{gnmiParentPath}, gnmi.GetRequest_ALL)
+		}
 		if err != nil {
 			// Return empty slice on NotFound instead of hard error (and never widen a
 			// scoped query to wildcard "*" since cross-VRF references are invalid in SR Linux).
@@ -866,9 +940,10 @@ func (p *GNMIProvider) leafRefGeneric(ctx context.Context, normTargetPath string
 	}
 
 	collectResp(resp)
-	// If CONFIG returned 0 candidates (e.g. leafref targets a state-only composite leaf
-	// such as /tunnel-interface/vxlan-interface/name), fall back to GetRequest_ALL once.
-	if len(out) == 0 && !usedAll {
+	// If CONFIG returned 0 candidates in candidate/default mode (e.g. leafref targets a
+	// state-only composite leaf such as /tunnel-interface/vxlan-interface/name), fall back
+	// to GetRequest_ALL once. Never fall back in running mode so state-only objects don't leak.
+	if len(out) == 0 && !usedAll && dsMode != model.DatastoreRunning {
 		if allResp, allErr := p.gnmiGet(ctx, []*gnmi.Path{gnmiParentPath}, gnmi.GetRequest_ALL); allErr == nil {
 			collectResp(allResp)
 		}

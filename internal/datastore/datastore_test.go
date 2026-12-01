@@ -1853,3 +1853,144 @@ func TestSubinterfaceIndexVsNameLeafRefTargets(t *testing.T) {
 		}
 	}
 }
+
+func TestRunningModeFiltersUnconfiguredStateInterfacesAndObjects(t *testing.T) {
+	sock := filepath.Join(t.TempDir(), "gnmi.sock")
+	mock, cleanup := startMockGNMIUnixServer(t, sock, false, "", "")
+	defer cleanup()
+
+	mock.handler = func(ctx context.Context, req *gnmi.GetRequest) (*gnmi.GetResponse, error) {
+		if len(req.GetPath()) == 0 || len(req.GetPath()[0].GetElem()) == 0 {
+			return &gnmi.GetResponse{}, nil
+		}
+		first := req.GetPath()[0].GetElem()[0].GetName()
+		switch first {
+		case "interface":
+			if req.GetType() == gnmi.GetRequest_CONFIG {
+				// Only ethernet-1/1 is actually configured in running config!
+				return &gnmi.GetResponse{
+					Notification: []*gnmi.Notification{
+						{
+							Update: []*gnmi.Update{
+								{
+									Path: &gnmi.Path{Elem: []*gnmi.PathElem{{Name: "interface"}}},
+									Val: &gnmi.TypedValue{
+										Value: &gnmi.TypedValue_JsonIetfVal{
+											JsonIetfVal: []byte(`{"interface":[
+												{"name":"ethernet-1/1","admin-state":"enable","subinterface":[{"index":0,"admin-state":"enable"}]}
+											]}`),
+										},
+									},
+								},
+							},
+						},
+					},
+				}, nil
+			}
+			// Operational state (ALL) includes unconfigured hardware port ethernet-1/13 too!
+			return &gnmi.GetResponse{
+				Notification: []*gnmi.Notification{
+					{
+						Update: []*gnmi.Update{
+							{
+								Path: &gnmi.Path{Elem: []*gnmi.PathElem{{Name: "interface"}}},
+								Val: &gnmi.TypedValue{
+									Value: &gnmi.TypedValue_JsonIetfVal{
+										JsonIetfVal: []byte(`{"interface":[
+											{"name":"ethernet-1/1","oper-state":"up","subinterface":[{"index":0,"oper-state":"up"}]},
+											{"name":"ethernet-1/13","oper-state":"down"}
+										]}`),
+									},
+								},
+							},
+						},
+					},
+				},
+			}, nil
+		case "system":
+			if req.GetType() == gnmi.GetRequest_CONFIG {
+				return &gnmi.GetResponse{}, nil
+			}
+			return &gnmi.GetResponse{
+				Notification: []*gnmi.Notification{
+					{
+						Update: []*gnmi.Update{
+							{
+								Path: &gnmi.Path{Elem: []*gnmi.PathElem{{Name: "system"}, {Name: "lldp"}, {Name: "interface"}}},
+								Val: &gnmi.TypedValue{
+									Value: &gnmi.TypedValue_JsonIetfVal{
+										JsonIetfVal: []byte(`{"interface":[{"name":"ethernet-1/13"}]}`),
+									},
+								},
+							},
+						},
+					},
+				},
+			}, nil
+		default:
+			return &gnmi.GetResponse{}, nil
+		}
+	}
+
+	p, err := Discover(Config{SocketPath: sock})
+	if err != nil {
+		t.Fatalf("Discover: %v", err)
+	}
+	defer p.Close()
+	ctx := context.Background()
+
+	// 1. running mode on /interface/name -> ONLY configured ethernet-1/1 (NO ethernet-1/13!).
+	runCands, err := p.QueryLeafRefTargetsScoped(ctx, "/interface/name", map[string]string{
+		model.ScopeKeyDatastore: model.DatastoreRunning,
+	})
+	if err != nil {
+		t.Fatalf("running /interface/name err: %v", err)
+	}
+	if len(runCands) != 1 || runCands[0].Value != "ethernet-1/1" {
+		t.Fatalf("expected running /interface/name to return ONLY [ethernet-1/1], got %+v", runCands)
+	}
+
+	// 2. candidate mode on /interface/name -> configured ethernet-1/1 first, then ethernet-1/13 tagged "unconfigured".
+	candCands, err := p.QueryLeafRefTargetsScoped(ctx, "/interface/name", map[string]string{
+		model.ScopeKeyDatastore: model.DatastoreCandidate,
+	})
+	if err != nil {
+		t.Fatalf("candidate /interface/name err: %v", err)
+	}
+	if len(candCands) != 2 || candCands[0].Value != "ethernet-1/1" || candCands[1].Value != "ethernet-1/13" || candCands[1].Tag != "unconfigured" {
+		t.Fatalf("expected candidate /interface/name [ethernet-1/1, ethernet-1/13(unconfigured)], got %+v", candCands)
+	}
+
+	// 3. state mode on /interface/name -> includes all operational ports.
+	stateCands, err := p.QueryLeafRefTargetsScoped(ctx, "/interface/name", map[string]string{
+		model.ScopeKeyDatastore: model.DatastoreState,
+	})
+	if err != nil {
+		t.Fatalf("state /interface/name err: %v", err)
+	}
+	if len(stateCands) != 2 {
+		t.Fatalf("expected state /interface/name to return 2 operational ports, got %+v", stateCands)
+	}
+
+	// 4. Generic YANG list in running mode NEVER falls back to GetRequest_ALL when CONFIG is empty.
+	runLLDP, err := p.QueryLeafRefTargetsScoped(ctx, "/system/lldp/interface/name", map[string]string{
+		model.ScopeKeyDatastore: model.DatastoreRunning,
+	})
+	if err != nil {
+		t.Fatalf("running /system/lldp/interface/name err: %v", err)
+	}
+	if len(runLLDP) != 0 {
+		t.Fatalf("expected running mode generic query not to leak state-only items, got %+v", runLLDP)
+	}
+
+	// 5. Same generic list in state mode DOES return state items.
+	stateLLDP, err := p.QueryLeafRefTargetsScoped(ctx, "/system/lldp/interface/name", map[string]string{
+		model.ScopeKeyDatastore: model.DatastoreState,
+	})
+	if err != nil {
+		t.Fatalf("state /system/lldp/interface/name err: %v", err)
+	}
+	if len(stateLLDP) != 1 || stateLLDP[0].Value != "ethernet-1/13" {
+		t.Fatalf("expected state mode generic query to return [ethernet-1/13], got %+v", stateLLDP)
+	}
+}
