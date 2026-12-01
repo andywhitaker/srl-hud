@@ -56,7 +56,7 @@ func (m *Model) updateSearchResults() {
 
 func (m *Model) handleSearchKeyMsg(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	switch msg.Type {
-	case tea.KeyEsc, tea.KeyF6:
+	case tea.KeyEsc, tea.KeyF4:
 		m.closeSearch(true)
 		return m, nil
 

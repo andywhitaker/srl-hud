@@ -81,7 +81,7 @@ func (m *Model) closeAuthModal() {
 // ensuring zero keystrokes ever leak into the child sr_cli PTY.
 func (m *Model) handleAuthModalKeyMsg(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	switch msg.Type {
-	case tea.KeyEsc, tea.KeyF4:
+	case tea.KeyEsc, tea.KeyF6:
 		m.closeAuthModal()
 		return m, nil
 	}
@@ -264,7 +264,7 @@ func (m *Model) renderAuthModalOverlay(baseLines []string, totalW, bodyH int) []
 
 	var content []string
 	// Title line
-	title := padPlainRight(" gNMI Login (F4)", innerW)
+	title := padPlainRight(" gNMI Login (F6)", innerW)
 	content = append(content, m.styles.modalTitle.Render(title))
 
 	// Subtitle / current connection status

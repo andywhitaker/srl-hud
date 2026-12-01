@@ -101,10 +101,10 @@ type Model struct {
 	liveWatchSynced   bool
 	liveWatchUpdating bool
 
-	// Interactive F4 gNMI authentication modal state.
+	// Interactive F6 gNMI authentication modal state.
 	authModal authModalState
 
-	// Instant fuzzy YANG schema search state (F6 or '/' in HUD).
+	// Instant fuzzy YANG schema search state (F4 or '/' in HUD).
 	search searchState
 
 	// showAllSchemaNodes toggles whether RO (state-only) children are visible
@@ -112,7 +112,7 @@ type Model struct {
 	showAllSchemaNodes bool
 
 	// liveDockOpen controls whether the fixed-height bottom Live Telemetry dock is expanded
-	// (true) or collapsed to a 1-line live summary strip (false). Toggle with F8 / 'l' / click.
+	// (true) or collapsed to a 1-line live summary strip (false). Toggle with F3 / 'l' / click.
 	liveDockOpen   bool
 	liveDockScroll int
 	liveDockStartY int
@@ -568,15 +568,12 @@ func (m *Model) handleKeyMsg(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return m, nil
 
 	case tea.KeyF3:
-		m.mouseEnabled = !m.mouseEnabled
-		if m.mouseEnabled {
-			return m, tea.EnableMouseCellMotion
-		}
-		return m, tea.DisableMouse
+		m.toggleLiveDock()
+		return m, nil
 
 	case tea.KeyF4:
 		m.helpOpen = false
-		m.openAuthModal()
+		m.openSearch()
 		return m, nil
 
 	case tea.KeyF5:
@@ -584,12 +581,15 @@ func (m *Model) handleKeyMsg(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 
 	case tea.KeyF6:
 		m.helpOpen = false
-		m.openSearch()
+		m.openAuthModal()
 		return m, nil
 
-	case tea.KeyF8:
-		m.toggleLiveDock()
-		return m, nil
+	case tea.KeyF7:
+		m.mouseEnabled = !m.mouseEnabled
+		if m.mouseEnabled {
+			return m, tea.EnableMouseCellMotion
+		}
+		return m, tea.DisableMouse
 	}
 
 	// Terminal-safe HUD width resize hotkeys:

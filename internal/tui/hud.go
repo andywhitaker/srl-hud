@@ -208,10 +208,10 @@ func (m *Model) renderLiveDock(lines []string, startRow, totalH, width, innerW i
 		var rightStyled string
 		if m.hasLiveCard() {
 			badgePlain, badgeStyle := m.liveCardBadge()
-			rightPlain = badgePlain + " [F8]"
-			rightStyled = badgeStyle.Render(badgePlain) + " " + m.styles.muted.Render("[F8]")
+			rightPlain = badgePlain + " [F3]"
+			rightStyled = badgeStyle.Render(badgePlain) + " " + m.styles.muted.Render("[F3]")
 		} else {
-			rightPlain = "[l/F8]"
+			rightPlain = "[l/F3]"
 			rightStyled = m.styles.muted.Render(rightPlain)
 		}
 		leftAvail := max(8, innerW-len(rightPlain)-1)
@@ -226,16 +226,16 @@ func (m *Model) renderLiveDock(lines []string, startRow, totalH, width, innerW i
 		return
 	}
 
-	// Expanded dock header bar: ▼ LIVE <CARD> ... ● LIVE [F8]
+	// Expanded dock header bar: ▼ LIVE <CARD> ... ● LIVE [F3]
 	titlePlain := "▼ " + m.liveDockTitle()
 	var rightPlain string
 	var rightStyled string
 	if m.hasLiveCard() {
 		badgePlain, badgeStyle := m.liveCardBadge()
-		rightPlain = badgePlain + " [F8]"
-		rightStyled = badgeStyle.Render(badgePlain) + " " + m.styles.muted.Render("[F8]")
+		rightPlain = badgePlain + " [F3]"
+		rightStyled = badgeStyle.Render(badgePlain) + " " + m.styles.muted.Render("[F3]")
 	} else {
-		rightPlain = "[l/F8]"
+		rightPlain = "[l/F3]"
 		rightStyled = m.styles.muted.Render(rightPlain)
 	}
 	leftAvail := max(8, innerW-len(rightPlain)-1)
@@ -259,7 +259,7 @@ func (m *Model) renderLiveDock(lines []string, startRow, totalH, width, innerW i
 		dockRows = m.buildActiveLiveCardBodyRows(innerW)
 	} else if !m.dataConnected() {
 		dockRows = []hudRenderedRow{
-			{text: m.styles.muted.Render(truncatePlain("Connect gNMI (F4) for realtime telemetry.", innerW))},
+			{text: m.styles.muted.Render(truncatePlain("Connect gNMI (F6) for realtime telemetry.", innerW))},
 		}
 	} else {
 		dockRows = []hudRenderedRow{
@@ -465,7 +465,7 @@ func (m *Model) buildInterfaceLeafRefRows(w int) []hudRenderedRow {
 
 	if !m.dataConnected() {
 		add(m.styles.badgeWarn.Render("YANG-only mode (no live gNMI)"), hudHit{})
-		add(m.styles.muted.Render("Connect gNMI (F4) to list free/bound ports."), hudHit{})
+		add(m.styles.muted.Render("Connect gNMI (F6) to list free/bound ports."), hudHit{})
 		return rows
 	}
 	if m.ifacesLoading && len(m.interfaces) == 0 {
@@ -644,7 +644,7 @@ func (m *Model) buildPolicyLeafRefRows(w int) []hudRenderedRow {
 
 	if !m.dataConnected() {
 		add(m.styles.badgeWarn.Render("YANG-only mode (no live gNMI)"), hudHit{})
-		add(m.styles.muted.Render("Connect gNMI (F4) to inspect live policies."), hudHit{})
+		add(m.styles.muted.Render("Connect gNMI (F6) to inspect live policies."), hudHit{})
 		return rows
 	}
 	if m.policiesLoading && len(m.policies) == 0 {
@@ -851,7 +851,7 @@ func (m *Model) buildGenericLeafRefRows(w int) []hudRenderedRow {
 
 	if !m.dataConnected() {
 		add(m.styles.badgeWarn.Render("YANG-only mode (no live gNMI)"), hudHit{})
-		add(m.styles.muted.Render("Connect gNMI (F4) to populate existing instances."), hudHit{})
+		add(m.styles.muted.Render("Connect gNMI (F6) to populate existing instances."), hudHit{})
 		return rows
 	}
 	if m.genericLoading && len(m.genericItems) == 0 {
@@ -1032,7 +1032,7 @@ func (m *Model) buildOverviewRows(w int) []hudRenderedRow {
 	}
 	if len(children) == 0 && hiddenRO == 0 {
 		if m.resolved.Node != nil && m.resolved.Node.IsLeaf() {
-			add(m.styles.muted.Render("Leaf node • press F6 to search or click CLI to X-Ray."), hudHit{})
+			add(m.styles.muted.Render("Leaf node • press F4 to search or click CLI to X-Ray."), hudHit{})
 		}
 		return rows
 	}
@@ -1496,12 +1496,12 @@ func (m *Model) buildHelpRows(w int) []hudRenderedRow {
 	add(m.styles.sectionTitle.Render("GLOBAL SHORTCUTS"))
 	addRow("F1 / ?", "Toggle this help sheet")
 	addRow("F2 / Ctrl+\\", "Toggle right HUD panel")
-	addRow("Ctrl+]", "Switch focus CLI ↔ HUD")
-	addRow("F3", "Toggle mouse mode (for copy)")
-	addRow("F4", "gNMI live auth modal")
+	addRow("F3 / Alt+l", "Toggle Live Telemetry dock")
+	addRow("F4", "Fuzzy YANG schema search")
 	addRow("F5", "Force refresh live data")
-	addRow("F6", "Fuzzy YANG schema search")
-	addRow("F8 / Alt+l", "Toggle Live Telemetry dock")
+	addRow("F6", "gNMI live auth modal")
+	addRow("F7", "Toggle mouse mode (for copy)")
+	addRow("Ctrl+]", "Switch focus CLI ↔ HUD")
 	addRow("Alt+1..9", "Quick-insert assist choice")
 	addRow("Alt+- / =", "Narrow / widen HUD pane")
 	addRow("Alt+a", "Toggle RO state children")
@@ -1636,12 +1636,12 @@ func (m *Model) renderFooter(width int) string {
 	}
 
 	// Right-side hints (adaptively shortened for narrow terminals).
-	hintsPlain := " F1 Help • F2 HUD • F4 Auth • F6 Search • F8 Live "
+	hintsPlain := " F1 Help • F2 HUD • F3 Live • F4 Search • F6 Auth "
 	if width < 126 {
-		hintsPlain = " F1 Help • F2 HUD • F4 Auth • F6 Search "
+		hintsPlain = " F1 Help • F2 HUD • F3 Live • F4 Search "
 	}
 	if width < 96 {
-		hintsPlain = " F1 Help • F2 HUD • F4 Auth "
+		hintsPlain = " F1 Help • F2 HUD • F3 Live "
 	}
 	if width < 72 {
 		hintsPlain = " F1 Help • F2 HUD "

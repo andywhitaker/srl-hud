@@ -711,17 +711,17 @@ func TestKeybindingInterceptionAndForwarding(t *testing.T) {
 		t.Fatalf("expected Esc to return focus to CLI")
 	}
 
-	// F3 toggles mouse capture.
+	// F7 toggles mouse capture.
 	if !m.MouseEnabled() {
 		t.Fatalf("expected mouse initially enabled")
 	}
-	_, cmd := m.Update(tea.KeyMsg{Type: tea.KeyF3})
+	_, cmd := m.Update(tea.KeyMsg{Type: tea.KeyF7})
 	if m.MouseEnabled() || cmd == nil {
-		t.Fatalf("expected F3 to disable mouse and return DisableMouse cmd")
+		t.Fatalf("expected F7 to disable mouse and return DisableMouse cmd")
 	}
-	_, cmd = m.Update(tea.KeyMsg{Type: tea.KeyF3})
+	_, cmd = m.Update(tea.KeyMsg{Type: tea.KeyF7})
 	if !m.MouseEnabled() || cmd == nil {
-		t.Fatalf("expected second F3 to re-enable mouse")
+		t.Fatalf("expected second F7 to re-enable mouse")
 	}
 
 	// Normal CLI keys forward cleanly to PTY stdin.
@@ -1616,10 +1616,10 @@ func TestF4LoginModalAuthFlow(t *testing.T) {
 		t.Fatalf("expected YANG-only in footer before login")
 	}
 
-	// Open modal via F4 -> username pre-filled ("admin"), password empty, activeField is password.
-	m.Update(tea.KeyMsg{Type: tea.KeyF4})
+	// Open modal via F6 -> username pre-filled ("admin"), password empty, activeField is password.
+	m.Update(tea.KeyMsg{Type: tea.KeyF6})
 	if !m.AuthModalOpen() {
-		t.Fatalf("expected F4 to open gNMI login modal")
+		t.Fatalf("expected F6 to open gNMI login modal")
 	}
 
 	// Type wrong password -> verify masked with '•', plaintext NEVER appears in View(), zero leak to PTY.
@@ -2137,10 +2137,10 @@ func TestFuzzyYANGSearchEnumCardPostCommitAndLiveVRF(t *testing.T) {
 		return nil
 	})
 
-	// 1. F6 opens YANG Search; typing filters results; Tab inserts CLI path; Enter opens X-Ray.
-	m.Update(tea.KeyMsg{Type: tea.KeyF6})
+	// 1. F4 opens YANG Search; typing filters results; Tab inserts CLI path; Enter opens X-Ray.
+	m.Update(tea.KeyMsg{Type: tea.KeyF4})
 	if !m.SearchOpen() {
-		t.Fatalf("expected F6 to open YANG search")
+		t.Fatalf("expected F4 to open YANG search")
 	}
 	for _, r := range "import-policy" {
 		m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{r}})
@@ -2158,7 +2158,7 @@ func TestFuzzyYANGSearchEnumCardPostCommitAndLiveVRF(t *testing.T) {
 	}
 
 	// Open search again and press Enter -> opens in X-Ray.
-	m.Update(tea.KeyMsg{Type: tea.KeyF6})
+	m.Update(tea.KeyMsg{Type: tea.KeyF4})
 	for _, r := range "admin-state" {
 		m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{r}})
 	}
@@ -2713,10 +2713,10 @@ func TestFixedBottomLiveDockZeroVerticalShiftAndToggle(t *testing.T) {
 		t.Errorf("expected expanded bottom dock header '▼ LIVE BGP (default)', got:\n%s", bgpView)
 	}
 
-	// 4. Press F8 -> collapses Live Dock to 1-line summary bar (`▸ LIVE BGP (default) • 1/1 est`).
-	m.Update(tea.KeyMsg{Type: tea.KeyF8})
+	// 4. Press F3 -> collapses Live Dock to 1-line summary bar (`▸ LIVE BGP (default) • 1/1 est`).
+	m.Update(tea.KeyMsg{Type: tea.KeyF3})
 	if m.LiveDockOpen() {
-		t.Fatalf("expected F8 to collapse Live Dock")
+		t.Fatalf("expected F3 to collapse Live Dock")
 	}
 	collapsedView := parser.StripANSI(m.View())
 	if !strings.Contains(collapsedView, "▸ LIVE BGP (default) • 1/1 est") {

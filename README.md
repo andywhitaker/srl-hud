@@ -14,7 +14,7 @@ On-box contextual HUD and click-to-inspect YANG X-Ray TUI wrapper for Nokia SR L
   - **Live VRF Card**: Network-instance type, oper state, Router-ID, active protocols, and bound subinterfaces with live status dots & IPv4 addresses.
   - **Live BGP / OSPF / IS-IS Protocol Cards**: Local AS/Router-ID/NET/areas and color-coded live neighbor/adjacency tables (`● established/full/up`, `◯ active/2way/init`, `✕ idle/down`).
 - **Smart Config vs. State Filtering**: In `running` and `candidate` modes, Context Overview hides `RO` state-only children by default — click `[+N RO · a]` or press `a` (HUD focused) / `Alt+A` to toggle **View All**.
-- **Instant Fuzzy YANG Search (`F6` or `/` in HUD)**: Search all 18,448+ indexed SR Linux YANG paths and descriptions locally in `<1ms` — press `Enter` to open in YANG X-Ray or `Tab` to insert the CLI path straight into `sr_cli`.
+- **Instant Fuzzy YANG Search (`F4` or `/` in HUD)**: Search all 18,448+ indexed SR Linux YANG paths and descriptions locally in `<1ms` — press `Enter` to open in YANG X-Ray or `Tab` to insert the CLI path straight into `sr_cli`.
 - **Live `enum` & Constraints Card**: Typing non-`leafref` leaves (like `admin-state `, `type `, `mtu `) surfaces valid enum choices (with `(default)` badged and `Alt+1..9` / click insertion) plus range, units, pattern, and description with zero network calls.
 - **Instant Post-Commit Refresh**: Automatically invalidates caches and refreshes HUD views the moment `* candidate` commits cleanly (`Dirty: true → false`).
 - **Live Contextual Right HUD**: Automatically follows your active `sr_cli` prompt context and typed command:
@@ -22,21 +22,23 @@ On-box contextual HUD and click-to-inspect YANG X-Ray TUI wrapper for Nokia SR L
   - **Routing Policy `leafref` preview**: Lists policies with inline statement matches (including resolved `prefix-set` CIDRs) and actions (`accept`/`reject`/modifications).
   - **Scoped Generic `leafref` & Container overview**: Scoped live candidates and live object previews for any YANG `leafref` (`prefix-set`, `peer-group`, TLS profiles, ACLs, etc.) plus schema children overview when navigating containers.
   - **Click / Hotkey Insertion**: Click a candidate row or press `Alt+1`..`Alt+9` to inject the selected value directly into the active `sr_cli` command line.
-- **One-Key In-TUI gNMI Login Modal (`F4`)**: Press `F4` (or click `YANG-only` / `gNMI ✓` on the footer bar) to authenticate directly in memory with a masked password input and immediately enable live gNMI queries and realtime `Subscribe` streams without restarting `sr_cli`.
+- **One-Key In-TUI gNMI Login Modal (`F6`)**: Press `F6` (or click `YANG-only` / `gNMI ✓` on the footer bar) to authenticate directly in memory with a masked password input and immediately enable live gNMI queries and realtime `Subscribe` streams without restarting `sr_cli`.
 - **Resizable Split Divider**: Drag the vertical HUD border (`┃` center grip) with the mouse or press `Alt+-` / `Alt+=` (or `Alt+,` / `Alt+.`) to narrow/widen the HUD pane in 4-column increments.
 - **Datastore Mode Awareness (`running` / `candidate` / `state`)**: Distinct color-coded badges and mode-aware HUD behavior — `state` mode prioritizes `RO` operational leaves and queries `STATE` in X-Ray; `running` and `candidate` prioritize `CONFIG` with a prominent `*` uncommitted indicator when dirty.
-- **Graceful Degradation**: Runs directly on SR Linux as a standalone binary (no `app_mgr` daemon or NDK registration). If no gNMI socket or credentials are available at startup, `srl-hud` launches in YANG-only mode and lets you authenticate at any time via `F4`.
+- **Graceful Degradation**: Runs directly on SR Linux as a standalone binary (no `app_mgr` daemon or NDK registration). If no gNMI socket or credentials are available at startup, `srl-hud` launches in YANG-only mode and lets you authenticate at any time via `F6`.
 
 ## Keybindings & Mouse Controls
 
 | Shortcut / Action | Behavior |
 |---|---|
+| `F1` (or `?` in HUD / click `[?]`) | Open / close Quick Help shortcut cheat sheet & session info |
 | `F2` or `Ctrl+\` | Toggle right HUD panel open/closed |
-| `Ctrl+]` | Switch keyboard focus between CLI pane and HUD pane |
-| `F3` | Toggle mouse capture on/off (native `Shift+Drag` copy/paste always works) |
-| `F4` (or click footer `YANG-only`/`gNMI ✓`) | Open in-TUI gNMI login modal (in-memory credentials only) |
+| `F3` (or `l` in HUD / `Alt+l` / click dock) | Expand / collapse fixed-height bottom Live Telemetry dock |
+| `F4` (or `/` in HUD) | Open instant fuzzy YANG schema search (`Enter` X-Ray, `Tab` insert path) |
 | `F5` (or `r` in HUD) | Refresh live gNMI data and restart active realtime stream |
-| `F6` (or `/` in HUD) | Open instant fuzzy YANG schema search (`Enter` X-Ray, `Tab` insert path) |
+| `F6` (or click footer `YANG-only`/`gNMI ✓`) | Open in-TUI gNMI login modal (in-memory credentials only) |
+| `F7` | Toggle mouse capture on/off (native `Shift+Drag` copy/paste always works) |
+| `Ctrl+]` | Switch keyboard focus between CLI pane and HUD pane |
 | `Alt+-` / `Alt+=` (or `Alt+,` / `Alt+.`) | Narrow / widen right HUD panel by 4 columns |
 | Drag vertical divider (`┃`) | Resize CLI vs. HUD split width smoothly with the mouse |
 | `Alt+1` .. `Alt+9` | Insert candidate 1..9 directly into `sr_cli` while typing |
