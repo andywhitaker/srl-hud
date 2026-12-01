@@ -40,10 +40,14 @@ type themeStyles struct {
 	codeText   lipgloss.Style
 
 	// Badges & states
-	badgeFree     lipgloss.Style
-	badgeBound    lipgloss.Style
-	badgeConfig   lipgloss.Style
-	badgeState    lipgloss.Style
+	badgeFree           lipgloss.Style
+	badgeBound          lipgloss.Style
+	badgeConfig         lipgloss.Style
+	badgeConfigDim      lipgloss.Style
+	badgeState          lipgloss.Style
+	childConfigured     lipgloss.Style
+	childConfiguredIcon lipgloss.Style
+	childUnconfigured   lipgloss.Style
 	badgeWarn     lipgloss.Style
 	badgeAccept   lipgloss.Style
 	badgeReject   lipgloss.Style
@@ -131,10 +135,14 @@ func newThemeStyles(profile termenv.Profile) themeStyles {
 		accentLink: s().Foreground(cAccent).Underline(true),
 		codeText:   s().Foreground(lipgloss.Color("117")),
 
-		badgeFree:     s().Foreground(cGreen).Bold(true),
-		badgeBound:    s().Foreground(cAmber),
-		badgeConfig:   s().Foreground(cGreen).Bold(true),
-		badgeState:    s().Foreground(cBlue).Bold(true),
+		badgeFree:           s().Foreground(cGreen).Bold(true),
+		badgeBound:          s().Foreground(cAmber),
+		badgeConfig:         s().Foreground(cGreen).Bold(true),
+		badgeConfigDim:      s().Foreground(lipgloss.Color("243")),
+		badgeState:          s().Foreground(cBlue).Bold(true),
+		childConfigured:     s().Foreground(lipgloss.Color("114")),
+		childConfiguredIcon: s().Foreground(lipgloss.Color("78")),
+		childUnconfigured:   s().Foreground(lipgloss.Color("248")),
 		badgeWarn:     s().Foreground(cAmber).Bold(true),
 		badgeAccept:   s().Foreground(cGreen).Bold(true),
 		badgeReject:   s().Foreground(cRed).Bold(true),

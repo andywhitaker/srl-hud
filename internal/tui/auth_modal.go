@@ -252,6 +252,11 @@ func (m *Model) handleAuthResultMsg(msg authResultMsg) (tea.Model, tea.Cmd) {
 	m.genericFetchedAt = time.Time{}
 	m.genericLoading = false
 	m.genericErr = nil
+	m.configuredChildrenPath = ""
+	m.configuredChildren = nil
+	m.configuredChildrenLoaded = false
+	m.configuredChildrenLoading = false
+	m.configuredChildrenFetchedAt = time.Time{}
 
 	var cmds []tea.Cmd
 	if cmd := fetchDeviceCapabilitiesCmd(m.cfg.Data, m.cfg.Schema); cmd != nil {

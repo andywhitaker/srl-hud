@@ -2014,3 +2014,106 @@ func TestNormalizeCapabilityModelName(t *testing.T) {
 	}
 }
 
+func TestGetConfiguredChildren(t *testing.T) {
+	sock := filepath.Join(t.TempDir(), "gnmi.sock")
+	mock, cleanup := startMockGNMIUnixServer(t, sock, false, "", "")
+	defer cleanup()
+
+	mock.handler = func(ctx context.Context, req *gnmi.GetRequest) (*gnmi.GetResponse, error) {
+		if len(req.GetPath()) == 0 || len(req.GetPath()[0].GetElem()) == 0 {
+			return &gnmi.GetResponse{
+				Notification: []*gnmi.Notification{
+					{
+						Update: []*gnmi.Update{
+							{
+								Path: &gnmi.Path{},
+								Val: &gnmi.TypedValue{
+									Value: &gnmi.TypedValue_JsonIetfVal{
+										JsonIetfVal: []byte(`{
+											"_preamble": {"header": {}},
+											"srl_nokia-interfaces:interface": [{"name": "ethernet-1/1"}],
+											"srl_nokia-network-instance:network-instance": [{"name": "default"}],
+											"srl_nokia-bfd:bfd": {},
+											"srl_nokia-qos:qos": []
+										}`),
+									},
+								},
+							},
+						},
+					},
+				},
+			}, nil
+		}
+		first := req.GetPath()[0].GetElem()[0]
+		switch first.GetName() {
+		case "interface":
+			return &gnmi.GetResponse{
+				Notification: []*gnmi.Notification{
+					{
+						Update: []*gnmi.Update{
+							{
+								Path: req.GetPath()[0],
+								Val: &gnmi.TypedValue{
+									Value: &gnmi.TypedValue_JsonIetfVal{
+										JsonIetfVal: []byte(`{
+											"srl_nokia-interfaces:interface": [{
+												"name": "ethernet-1/1",
+												"admin-state": "enable",
+												"description": "Uplink",
+												"subinterface": [{"index": 0}],
+												"sflow": {}
+											}]
+										}`),
+									},
+								},
+							},
+						},
+					},
+				},
+			}, nil
+		default:
+			return nil, status.Error(codes.NotFound, "not found")
+		}
+	}
+
+	p, err := Discover(Config{SocketPath: sock})
+	if err != nil {
+		t.Fatalf("Discover: %v", err)
+	}
+	defer p.Close()
+
+	ctx := context.Background()
+
+	rootSet, err := p.GetConfiguredChildren(ctx, "/")
+	if err != nil {
+		t.Fatalf("GetConfiguredChildren(/) err: %v", err)
+	}
+	if !rootSet["interface"] || !rootSet["network-instance"] || !rootSet["bfd"] {
+		t.Fatalf("expected interface, network-instance, and presence container bfd to be configured, got %+v", rootSet)
+	}
+	if rootSet["qos"] || rootSet["_preamble"] || rootSet["acl"] {
+		t.Fatalf("expected empty list qos, _preamble, and absent acl not to be marked configured, got %+v", rootSet)
+	}
+
+	ifSet, err := p.GetConfiguredChildren(ctx, "/interface[name=ethernet-1/1]")
+	if err != nil {
+		t.Fatalf("GetConfiguredChildren(/interface[name=ethernet-1/1]) err: %v", err)
+	}
+	if !ifSet["admin-state"] || !ifSet["description"] || !ifSet["subinterface"] || !ifSet["sflow"] {
+		t.Fatalf("expected configured interface children, got %+v", ifSet)
+	}
+	if ifSet["mtu"] || ifSet["lag"] {
+		t.Fatalf("expected unconfigured mtu/lag not to be set, got %+v", ifSet)
+	}
+
+	// Missing container returns empty set with nil error.
+	emptySet, err := p.GetConfiguredChildren(ctx, "/tunnel-interface[name=vxlan99]")
+	if err != nil {
+		t.Fatalf("expected NotFound to return empty map without error, got %v", err)
+	}
+	if len(emptySet) != 0 {
+		t.Fatalf("expected empty map for absent path, got %+v", emptySet)
+	}
+}
+
+

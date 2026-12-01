@@ -1092,15 +1092,29 @@ func (m *Model) buildOverviewRows(w int) []hudRenderedRow {
 		return rows
 	}
 
+	configuredSet, hasConfiguredInfo := m.activeRunningConfiguredChildren()
+
 	sel := clampIndex(m.selectedIdx, len(children))
 	inspectCol := max(1, w-1) // right-edge " ⓘ" icon click target (relX >= innerW-1 covers 3 cols)
 	for i, ch := range children {
 		icon := kindIcon(ch.Kind)
 		badge := "RW"
+		iconStyle := m.styles.accentLink
+		nameStyle := m.styles.valueText
 		badgeStyle := m.styles.badgeConfig
 		if !ch.Config {
 			badge = "RO"
 			badgeStyle = m.styles.badgeState
+		} else if hasConfiguredInfo {
+			if configuredSet[ch.Name] {
+				iconStyle = m.styles.childConfiguredIcon
+				nameStyle = m.styles.childConfigured
+				badgeStyle = m.styles.badgeConfig
+			} else {
+				iconStyle = m.styles.muted
+				nameStyle = m.styles.childUnconfigured
+				badgeStyle = m.styles.badgeConfigDim
+			}
 		}
 		// Reserve 2 columns at right edge for " ⓘ" so icons align cleanly in a vertical column.
 		bodyW := max(8, w-2)
@@ -1125,8 +1139,8 @@ func (m *Model) buildOverviewRows(w int) []hudRenderedRow {
 			if descW >= 6 && ch.Description != "" {
 				descText = truncatePlain(firstSentence(ch.Description), descW)
 			}
-			line := m.styles.accentLink.Render(icon) + " " +
-				m.styles.valueText.Render(padPlainRight(ch.Name, nameW)) + " " +
+			line := iconStyle.Render(icon) + " " +
+				nameStyle.Render(padPlainRight(ch.Name, nameW)) + " " +
 				badgeStyle.Render(badge)
 			if descText != "" {
 				line += " " + m.styles.muted.Render(descText)
@@ -1138,6 +1152,20 @@ func (m *Model) buildOverviewRows(w int) []hudRenderedRow {
 	}
 
 	return rows
+}
+
+// activeRunningConfiguredChildren returns the committed-config child set for the
+// current overview context strictly when in running datastore mode with a live gNMI
+// connection and a matching concrete path (never in candidate or state mode).
+func (m *Model) activeRunningConfiguredChildren() (map[string]bool, bool) {
+	if m.cliCtx.Datastore != model.DatastoreRunning || !m.dataConnected() || !m.configuredChildrenLoaded {
+		return nil, false
+	}
+	cur := m.currentConcreteOverviewPath()
+	if cur == "" || m.configuredChildrenPath != cur {
+		return nil, false
+	}
+	return m.configuredChildren, true
 }
 
 // buildEnumConstraintRows renders a zero-latency live card for non-leafref YANG leaves

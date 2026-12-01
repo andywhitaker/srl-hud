@@ -84,6 +84,13 @@ type (
 		err   error
 	}
 
+	configuredChildrenLoadedMsg struct {
+		seq          uint64
+		concretePath string
+		configured   map[string]bool
+		err          error
+	}
+
 	clipboardStatusMsg struct {
 		text string
 		err  error
@@ -918,6 +925,24 @@ func watchTargetDependsOnPartialToken(active, prompt model.WatchTarget, tok stri
 		return active.TunnelInterface != prompt.TunnelInterface && strings.EqualFold(active.TunnelInterface, tok)
 	}
 	return false
+}
+
+func fetchConfiguredChildrenCmd(data model.DataProvider, seq uint64, concretePath string) tea.Cmd {
+	provider, ok := data.(model.ConfiguredChildrenProvider)
+	if !ok || data == nil {
+		return nil
+	}
+	return func() tea.Msg {
+		ctx, cancel := context.WithTimeout(context.Background(), fetchTimeout)
+		defer cancel()
+		items, err := provider.GetConfiguredChildren(ctx, concretePath)
+		return configuredChildrenLoadedMsg{
+			seq:          seq,
+			concretePath: concretePath,
+			configured:   items,
+			err:          err,
+		}
+	}
 }
 
 func scheduleClipboardClearCmd(seq uint64) tea.Cmd {

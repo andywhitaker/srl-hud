@@ -347,3 +347,10 @@ type DataProvider interface {
 type DeviceCapabilitiesProvider interface {
 	GetDeviceCapabilities(ctx context.Context) (*DeviceCapabilities, error)
 }
+
+// ConfiguredChildrenProvider is an optional interface implemented by live DataProvider
+// implementations (such as GNMIProvider) that can report which direct child YANG nodes
+// currently exist in the committed running configuration at concretePath.
+type ConfiguredChildrenProvider interface {
+	GetConfiguredChildren(ctx context.Context, concretePath string) (map[string]bool, error)
+}

@@ -34,6 +34,7 @@ type GNMIProvider struct {
 var (
 	_ model.DataProvider               = (*GNMIProvider)(nil)
 	_ model.DeviceCapabilitiesProvider = (*GNMIProvider)(nil)
+	_ model.ConfiguredChildrenProvider = (*GNMIProvider)(nil)
 )
 
 // BackendName returns a human-readable identifier for the active gNMI transport.
@@ -369,6 +370,185 @@ func extractModuleNamesFromResponse(resp *gnmi.GetResponse) map[string]bool {
 						if s, ok := x["name"].(string); ok {
 							addMod(s)
 						}
+					}
+				}
+			}
+		}
+	}
+	return out
+}
+
+// GetConfiguredChildren returns the set of direct child YANG element names that
+// currently exist in the committed running configuration at concretePath
+// (e.g. "/", "/interface[name=ethernet-1/1]", "/network-instance[name=default]/protocols").
+func (p *GNMIProvider) GetConfiguredChildren(ctx context.Context, concretePath string) (map[string]bool, error) {
+	if p == nil || p.client == nil {
+		return nil, fmt.Errorf("gNMI client not initialized")
+	}
+
+	normPath := strings.TrimSpace(concretePath)
+	if normPath == "" {
+		normPath = "/"
+	}
+	if normPath != "/" {
+		normPath = strings.TrimRight(normPath, "/")
+	}
+
+	cacheKey := "cfg-children:" + normPath
+	if cached, ok := p.cache.get(cacheKey); ok {
+		return cloneBoolMap(cached.(map[string]bool)), nil
+	}
+
+	var gnmiPath *gnmi.Path
+	if normPath == "/" {
+		gnmiPath = &gnmi.Path{}
+	} else {
+		var err error
+		gnmiPath, err = parseGNMIPath(normPath)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	resp, err := p.gnmiGet(ctx, []*gnmi.Path{gnmiPath}, gnmi.GetRequest_CONFIG)
+	if err != nil {
+		if isAuthError(err) {
+			return nil, err
+		}
+		if isNotFoundLike(err) {
+			empty := map[string]bool{}
+			p.cache.set(cacheKey, cloneBoolMap(empty))
+			return empty, nil
+		}
+		return nil, err
+	}
+
+	out := extractConfiguredChildrenFromResponse(resp, gnmiPath)
+	p.cache.set(cacheKey, cloneBoolMap(out))
+	return out, nil
+}
+
+func cloneBoolMap(in map[string]bool) map[string]bool {
+	if in == nil {
+		return nil
+	}
+	out := make(map[string]bool, len(in))
+	for k, v := range in {
+		out[k] = v
+	}
+	return out
+}
+
+func extractConfiguredChildrenFromResponse(resp *gnmi.GetResponse, reqPath *gnmi.Path) map[string]bool {
+	out := make(map[string]bool)
+	if resp == nil {
+		return out
+	}
+
+	reqElems := reqPath.GetElem()
+	targetName := ""
+	var reqKeys map[string]string
+	primaryKey := ""
+	if len(reqElems) > 0 {
+		lastElem := reqElems[len(reqElems)-1]
+		targetName = stripModulePrefix(lastElem.GetName())
+		reqKeys = lastElem.GetKey()
+		if pk, ok := model.DefaultListPrimaryKey(targetName); ok {
+			primaryKey = pk
+		}
+		if primaryKey == "" {
+			for k := range reqKeys {
+				primaryKey = k
+				break
+			}
+		}
+	}
+
+	addKeysFromMap := func(m map[string]any) {
+		for rawK, val := range m {
+			if val == nil {
+				continue
+			}
+			// Empty list [] has no configured instances; an empty map {} (presence container) DOES exist.
+			if sl, ok := val.([]any); ok && len(sl) == 0 {
+				continue
+			}
+			clean := stripModulePrefix(strings.TrimSpace(rawK))
+			if clean == "" || strings.HasPrefix(clean, "_") {
+				continue
+			}
+			out[clean] = true
+		}
+	}
+
+	for _, notif := range resp.GetNotification() {
+		prefixLen := len(notif.GetPrefix().GetElem())
+		for _, upd := range notif.GetUpdate() {
+			updElems := upd.GetPath().GetElem()
+			totalElems := prefixLen + len(updElems)
+
+			// If server returned individual child path updates under reqPath, record the
+			// immediate child segment name directly.
+			if totalElems > len(reqElems) {
+				idx := len(reqElems) - prefixLen
+				if idx >= 0 && idx < len(updElems) {
+					if childName := stripModulePrefix(updElems[idx].GetName()); childName != "" && !strings.HasPrefix(childName, "_") {
+						out[childName] = true
+					}
+					continue
+				}
+			}
+
+			raw := decodeTypedValueJSON(upd.GetVal())
+			if raw == nil {
+				continue
+			}
+
+			// Root path "/" returns a JSON map of top-level containers/lists.
+			if len(reqElems) == 0 {
+				if m, ok := raw.(map[string]any); ok {
+					addKeysFromMap(m)
+				}
+				continue
+			}
+
+			// Keyed list element (e.g. /interface[name=ethernet-1/1] or /network-instance[name=default]).
+			if len(reqKeys) > 0 {
+				if objs := extractListObjects(raw, targetName, primaryKey); len(objs) > 0 {
+					chosen := objs[0]
+					for _, obj := range objs {
+						if objectMatchesKeys(obj, reqKeys) {
+							chosen = obj
+							break
+						}
+					}
+					addKeysFromMap(chosen)
+					continue
+				}
+			}
+
+			switch x := raw.(type) {
+			case map[string]any:
+				// Unwrap single-key wrapper matching targetName (e.g. {"srl_nokia-bgp:bgp": {...}}).
+				if len(x) == 1 && targetName != "" {
+					if inner, found := findField(x, targetName); found {
+						if im, ok := inner.(map[string]any); ok {
+							x = im
+						}
+					}
+				}
+				addKeysFromMap(x)
+			case []any:
+				if len(x) > 0 {
+					if firstMap, ok := x[0].(map[string]any); ok {
+						chosen := firstMap
+						for _, item := range x {
+							if im, ok := item.(map[string]any); ok && objectMatchesKeys(im, reqKeys) {
+								chosen = im
+								break
+							}
+						}
+						addKeysFromMap(chosen)
 					}
 				}
 			}

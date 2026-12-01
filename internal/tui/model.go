@@ -88,6 +88,13 @@ type Model struct {
 	genericLoading    bool
 	genericErr        error
 
+	// Cached committed-config child presence for running-mode subtle highlight.
+	configuredChildrenPath      string
+	configuredChildren          map[string]bool
+	configuredChildrenLoaded    bool
+	configuredChildrenLoading   bool
+	configuredChildrenFetchedAt time.Time
+
 	// Realtime gNMI Subscribe watch state.
 	activeWatchTarget model.WatchTarget
 	watchSeq          uint64
@@ -349,6 +356,21 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.ifacesErr = nil
 		m.interfaces = msg.items
 		m.ifacesFetchedAt = time.Now()
+		return m, nil
+
+	case configuredChildrenLoadedMsg:
+		if msg.concretePath == m.configuredChildrenPath {
+			m.configuredChildrenLoading = false
+		}
+		if msg.err != nil {
+			return m, nil
+		}
+		if msg.concretePath == m.currentConcreteOverviewPath() {
+			m.configuredChildrenPath = msg.concretePath
+			m.configuredChildren = msg.configured
+			m.configuredChildrenLoaded = true
+			m.configuredChildrenFetchedAt = time.Now()
+		}
 		return m, nil
 
 	case policiesLoadedMsg:
@@ -1637,6 +1659,9 @@ func (m *Model) invalidateDatastoreCaches() {
 	m.ifacesFetchedAt = time.Time{}
 	m.policiesFetchedAt = time.Time{}
 	m.genericFetchedAt = time.Time{}
+	m.configuredChildrenFetchedAt = time.Time{}
+	m.configuredChildrenLoaded = false
+	m.configuredChildrenLoading = false
 	m.prefixSets = make(map[string]*model.PrefixSetInfo)
 	m.prefixSetsLoading = make(map[string]bool)
 	if invalidator, ok := m.cfg.Data.(interface{ InvalidateCache() }); ok {
@@ -1683,6 +1708,28 @@ func (m *Model) fetchContextDataCmd(force bool) tea.Cmd {
 	var cmds []tea.Cmd
 
 	switch m.resolved.ViewKind {
+	case HUDViewOverview:
+		if m.cliCtx.Datastore == model.DatastoreRunning {
+			if concrete := m.currentConcreteOverviewPath(); concrete != "" {
+				pathChanged := m.configuredChildrenPath != concrete
+				stale := !m.configuredChildrenLoaded || now.Sub(m.configuredChildrenFetchedAt) > dataCacheTTL
+				if force || pathChanged || (!m.configuredChildrenLoading && stale) {
+					if pathChanged {
+						m.configuredChildren = nil
+						m.configuredChildrenLoaded = false
+					}
+					m.configuredChildrenPath = concrete
+					m.configuredChildrenLoading = true
+					m.fetchSeq++
+					if cmd := fetchConfiguredChildrenCmd(m.cfg.Data, m.fetchSeq, concrete); cmd != nil {
+						cmds = append(cmds, cmd)
+					} else {
+						m.configuredChildrenLoading = false
+					}
+				}
+			}
+		}
+
 	case HUDViewInterfaceLeafRef:
 		if force || (!m.ifacesLoading && (len(m.interfaces) == 0 || now.Sub(m.ifacesFetchedAt) > dataCacheTTL)) {
 			m.ifacesLoading = true
@@ -1730,6 +1777,27 @@ func (m *Model) fetchContextDataCmd(force bool) tea.Cmd {
 	}
 
 	return tea.Batch(cmds...)
+}
+
+// currentConcreteOverviewPath returns the concrete gNMI path suitable for querying
+// direct configured children in running mode (e.g. "/", "/interface[name=ethernet-1/1]",
+// "/network-instance[name=default]/protocols"), or "" if the current overview node is
+// a leaf or an unkeyed list.
+func (m *Model) currentConcreteOverviewPath() string {
+	if m.resolved.Node != nil && m.resolved.Node.IsLeaf() {
+		return ""
+	}
+	concrete := strings.TrimSpace(m.resolved.GNMIPath)
+	if concrete == "" {
+		concrete = "/"
+	}
+	if concrete != "/" {
+		concrete = strings.TrimRight(concrete, "/")
+	}
+	if m.resolved.Node != nil && m.resolved.Node.IsList() && !strings.HasSuffix(concrete, "]") {
+		return ""
+	}
+	return concrete
 }
 
 func (m *Model) fetchPrefixSetsForSelectedPolicy() tea.Cmd {

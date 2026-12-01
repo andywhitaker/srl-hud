@@ -259,8 +259,10 @@ type mockDataProvider struct {
 	prefixSets     map[string]*model.PrefixSetInfo
 	leafRefs       map[string][]model.LeafRefCandidate
 	scopedLeafRefs map[string][]model.LeafRefCandidate
-	objectPreviews map[string][]string
-	stateValues    map[string]string
+	objectPreviews     map[string][]string
+	stateValues        map[string]string
+	configuredChildren map[string]map[string]bool
+	configuredCalls    []string
 
 	lastLeafRefTarget string
 	lastScopeKeys     map[string]string
@@ -552,6 +554,21 @@ func (d *mockDataProvider) Watch(ctx context.Context, target model.WatchTarget) 
 	ch := make(chan model.LiveUpdate)
 	close(ch)
 	return ch, nil
+}
+
+func (d *mockDataProvider) GetConfiguredChildren(_ context.Context, concretePath string) (map[string]bool, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.configuredCalls = append(d.configuredCalls, concretePath)
+	if d.configuredChildren == nil {
+		return map[string]bool{}, nil
+	}
+	src := d.configuredChildren[concretePath]
+	out := make(map[string]bool, len(src))
+	for k, v := range src {
+		out[k] = v
+	}
+	return out, nil
 }
 
 func (d *mockDataProvider) Close() error {
@@ -1428,8 +1445,34 @@ func TestRealtimeWatchInterfaceAndBGPLifecycle(t *testing.T) {
 			},
 		},
 	}
-	msg := watchCmd()
-	_, nextCmd := m.Update(msg)
+	stepCmd := func(cmd tea.Cmd) tea.Cmd {
+		if cmd == nil {
+			return nil
+		}
+		var chained tea.Cmd
+		var dispatch func(msg tea.Msg)
+		dispatch = func(msg tea.Msg) {
+			if msg == nil {
+				return
+			}
+			if batch, ok := msg.(tea.BatchMsg); ok {
+				for _, sub := range batch {
+					if sub != nil {
+						dispatch(sub())
+					}
+				}
+				return
+			}
+			_, next := m.Update(msg)
+			if next != nil {
+				chained = next
+			}
+		}
+		dispatch(cmd())
+		return chained
+	}
+
+	nextCmd := stepCmd(watchCmd)
 	if nextCmd == nil {
 		t.Fatalf("expected chained waitForWatchUpdate cmd after live update")
 	}
@@ -1503,7 +1546,7 @@ func TestRealtimeWatchInterfaceAndBGPLifecycle(t *testing.T) {
 			},
 		},
 	}
-	m.Update(bgpCmd())
+	stepCmd(bgpCmd)
 
 	bgpView := parser.StripANSI(m.View())
 	for _, want := range []string{
@@ -3170,3 +3213,71 @@ func TestConsistentClickCompleteAndInspectIconXRay(t *testing.T) {
 		t.Fatalf("expected 'x' in HUD to open selected child in 2:X-Ray, got tab=%v", m.ActiveTab())
 	}
 }
+
+func TestRunningModeConfiguredChildHighlight(t *testing.T) {
+	dp := newMockDataProvider()
+	dp.configuredChildren = map[string]map[string]bool{
+		"/interface[name=ethernet-1/1]": {
+			"description":  true,
+			"subinterface": true,
+		},
+	}
+
+	m, err := NewModel(Config{
+		Schema:         newMockSchema(),
+		Data:           dp,
+		InitialHUDOpen: true,
+		ColorMode:      "256",
+	})
+	if err != nil {
+		t.Fatalf("NewModel: %v", err)
+	}
+	m.Update(tea.WindowSizeMsg{Width: 140, Height: 42})
+
+	// 1. In running mode at /interface ethernet-1/1, configured children (description, subinterface)
+	// get subtle mint highlight (256-color 114) while unconfigured children (admin-state) get calm gray (248).
+	m.FeedVTOutput([]byte("--{ running }--[ interface ethernet-1/1 ]--\r\nA:leaf1# "))
+	runCmd(m, m.EvaluateContextNow())
+	rowsRunning := m.buildOverviewRows(50)
+	var descRow, adminRow string
+	for _, r := range rowsRunning {
+		switch r.hit.value {
+		case "description":
+			descRow = r.text
+		case "admin-state":
+			adminRow = r.text
+		}
+	}
+	if descRow == "" || adminRow == "" {
+		t.Fatalf("expected description and admin-state rows in overview, got desc=%q admin=%q", descRow, adminRow)
+	}
+	if !strings.Contains(descRow, "38;5;114") {
+		t.Fatalf("expected configured child 'description' in running mode to use subtle mint color 114, got %q", descRow)
+	}
+	if !strings.Contains(adminRow, "38;5;248") {
+		t.Fatalf("expected unconfigured child 'admin-state' in running mode to use softer gray 248, got %q", adminRow)
+	}
+
+	// 2. Switching to candidate mode must NOT apply configured/unconfigured color difference
+	// (avoids ever contradicting uncommitted edits).
+	dp.mu.Lock()
+	callsBeforeCandidate := len(dp.configuredCalls)
+	dp.mu.Unlock()
+	m.FeedVTOutput([]byte("\x1b[2J\x1b[H--{ candidate shared default }--[ interface ethernet-1/1 ]--\r\nA:leaf1# "))
+	runCmd(m, m.EvaluateContextNow())
+	dp.mu.Lock()
+	callsAfterCandidate := len(dp.configuredCalls)
+	dp.mu.Unlock()
+	if callsAfterCandidate != callsBeforeCandidate {
+		t.Fatalf("expected no GetConfiguredChildren query in candidate mode, got %d new calls", callsAfterCandidate-callsBeforeCandidate)
+	}
+	rowsCand := m.buildOverviewRows(50)
+	for _, r := range rowsCand {
+		if r.hit.value == "description" || r.hit.value == "admin-state" {
+			if strings.Contains(r.text, "38;5;114") || strings.Contains(r.text, "38;5;248") {
+				t.Fatalf("candidate mode should not highlight configured/unconfigured children, row=%q", r.text)
+			}
+		}
+	}
+}
+
