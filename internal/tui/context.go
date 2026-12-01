@@ -109,9 +109,10 @@ type resolvedContext struct {
 	WatchTarget      model.WatchTarget
 }
 
-// resolveActiveContext maps a parsed CLIContext against SchemaIndex to determine
-// the active YANG node, committed prompt anchor, any active leafref/enum assist,
-// ancestor scope keys, filter token, and stable WatchTarget.
+// resolveActiveContext maps a parsed CLIContext against SchemaIndex using the unified
+// single-pass parser.WalkCLIContext state machine to determine the active YANG node,
+// committed prompt anchor, any active leafref/enum assist, ancestor scope keys,
+// filter token, and stable WatchTarget.
 func resolveActiveContext(cliCtx model.CLIContext, schema model.SchemaIndex) resolvedContext {
 	res := resolvedContext{
 		SchemaPath:       "/",
@@ -121,11 +122,13 @@ func resolveActiveContext(cliCtx model.CLIContext, schema model.SchemaIndex) res
 		PromptGNMIPath:   "/",
 	}
 
-	norm := parser.NormalizeSegmentsToSchema(cliCtx.ActivePath, schema)
+	walk := parser.WalkCLIContext(cliCtx, schema)
+	norm := walk.Norm
 	if norm.SchemaPath != "" {
 		res.SchemaPath = norm.SchemaPath
 	}
 	res.GNMIPath = buildGNMIPath(norm.ConcreteSegments, schema)
+	res.Node = walk.Node
 
 	promptNorm := parser.NormalizeSegmentsToSchema(cliCtx.PromptPath, schema)
 	if promptNorm.SchemaPath != "" {
@@ -133,70 +136,23 @@ func resolveActiveContext(cliCtx model.CLIContext, schema model.SchemaIndex) res
 	}
 	res.PromptGNMIPath = buildGNMIPath(promptNorm.ConcreteSegments, schema)
 	res.PromptKeyValues = cloneScopeKeys(promptNorm.KeyValues)
-
-	var node *model.SchemaNode
-	if schema != nil && res.SchemaPath != "" {
-		if n, ok := schema.Lookup(res.SchemaPath); ok {
-			node = n
-		}
-	}
-	res.Node = node
-
-	// Universal live child-keyword filtering: when the user is mid-word typing a child
-	// keyword under a container/list (e.g. "sub" under "/interface ethernet-1/1", "net" at "/",
-	// or an ambiguous prefix like "bgp" when siblings "bgp-evpn"/"bgp-vpn" also exist),
-	// keep the HUD anchored on the parent node and filter CHILDREN by the typed token!
-	childFilter := ""
-	if schema != nil && !cliCtx.TrailingSpace &&
-		cliCtx.CurrentToken != "" && len(cliCtx.Tokens) > 0 && len(cliCtx.ActivePath) > 0 &&
-		cliCtx.ActivePath[len(cliCtx.ActivePath)-1] == cliCtx.CurrentToken {
-		parentSegs := cliCtx.ActivePath[:len(cliCtx.ActivePath)-1]
-		parentNorm := parser.NormalizeSegmentsToSchema(parentSegs, schema)
-		parentPath := parentNorm.SchemaPath
-		if parentPath == "" {
-			parentPath = "/"
-		}
-		var parentNode *model.SchemaNode
-		if parentPath != "/" {
-			parentNode, _ = schema.Lookup(parentPath)
-		}
-		if parentPath == "/" || parentNode != nil {
-			shouldFilterParent := false
-			if node == nil {
-				// Partial token does not match any YANG node yet -> filter parent's CHILDREN.
-				shouldFilterParent = true
-			} else if parentPath != res.SchemaPath {
-				// Exact match (e.g. "bgp"), check if parent has another child starting with the same prefix
-				// (e.g. "bgp-evpn", "bgp-vpn") so we don't jump away mid-word before Space/Enter.
-				tokLow := strings.ToLower(cliCtx.CurrentToken)
-				for _, sib := range schema.Children(parentPath) {
-					if sib != nil && len(sib.Name) > len(cliCtx.CurrentToken) &&
-						strings.HasPrefix(strings.ToLower(sib.Name), tokLow) {
-						shouldFilterParent = true
-						break
-					}
-				}
-			}
-			if shouldFilterParent {
-				norm = parentNorm
-				res.SchemaPath = parentPath
-				res.GNMIPath = buildGNMIPath(parentNorm.ConcreteSegments, schema)
-				node = parentNode
-				res.Node = parentNode
-				childFilter = cliCtx.CurrentToken
-			}
-		}
-	}
-
 	if schema != nil && res.PromptSchemaPath != "" {
 		if pn, ok := schema.Lookup(res.PromptSchemaPath); ok {
 			res.PromptNode = pn
 		}
 	}
 
+	node := walk.Node
+	if node == nil && schema != nil && res.SchemaPath != "" {
+		if n, ok := schema.Lookup(res.SchemaPath); ok {
+			node = n
+			res.Node = n
+		}
+	}
+
 	leafRefTarget := ""
 	leafRefRawPath := ""
-	expectingListKey := false
+	isReadOnlyMode := cliCtx.Datastore == model.DatastoreRunning || cliCtx.Datastore == model.DatastoreState
 
 	// 1. Direct leaf/leaf-list with LeafRefTarget.
 	if node != nil && node.LeafRefTarget != "" {
@@ -204,53 +160,32 @@ func resolveActiveContext(cliCtx model.CLIContext, schema model.SchemaIndex) res
 		leafRefRawPath = node.LeafRefRawPath
 	}
 
-	// 2. List primary key assist:
-	//    - In read-only modes (running / state), you CANNOT create or bind new entries — SR Linux
-	//      only lets you enter instances that ALREADY exist in this list! So for EVERY keyed list
-	//      (even if its key is a leafref like /network-instance/interface or an identityref like
-	//      /network-instance/protocols/bgp/afi-safi), query existing instances of THIS list scoped
-	//      to enclosing concrete ancestor keys.
-	//    - In candidate (editable) mode, follow keyNode.LeafRefTarget (all compatible targets you
-	//      can bind) or keyNode.Enums (all valid enum/identityref choices you can create), or fall
-	//      back to existing instances of this list for free-form string/integer keys.
-	isReadOnlyMode := cliCtx.Datastore == model.DatastoreRunning || cliCtx.Datastore == model.DatastoreState
+	// 2. List primary key assist (driven directly by walk.Expectation == ExpectListKey):
+	//    - In read-only modes (running / state), only existing instances of THIS list can be
+	//      entered, so query existing instances scoped to enclosing concrete ancestor keys.
+	//    - In candidate (editable) mode, follow keyNode.LeafRefTarget or keyNode.Enums, or
+	//      fall back to existing instances of this list for free-form string/integer keys.
 	var listKeyEnumNode *model.SchemaNode
-	if leafRefTarget == "" && node != nil && node.IsList() && len(node.Keys) > 0 {
-		keyVal := ""
-		if norm.KeyValues != nil {
-			keyVal = norm.KeyValues[node.Name]
-		}
-		var keyNode *model.SchemaNode
-		if schema != nil {
+	if leafRefTarget == "" && walk.Expectation == parser.ExpectListKey && node != nil && node.IsList() && len(node.Keys) > 0 {
+		keyNode := walk.KeyNode
+		if keyNode == nil && schema != nil {
 			keyNode, _ = schema.Lookup(node.Path + "/" + node.Keys[0])
 		}
-
-		expectingTypedKey := len(cliCtx.Tokens) > 0 &&
-			((keyVal == "" && cliCtx.TrailingSpace) || (keyVal != "" && !cliCtx.TrailingSpace && cliCtx.CurrentToken == keyVal))
+		expectingTypedKey := len(cliCtx.Tokens) > 0 && (cliCtx.TrailingSpace || walk.PartialToken != "")
 
 		if isReadOnlyMode {
 			if expectingTypedKey {
 				leafRefTarget = model.NormalizePath(node.Path + "/" + node.Keys[0])
-				expectingListKey = true
 				res.IsListKeyLookup = true
 			}
 		} else if keyNode != nil && keyNode.LeafRefTarget != "" {
-			// Candidate/editable mode: activate leafref picker when no key yet or actively typing the key.
-			if keyVal == "" || (!cliCtx.TrailingSpace && cliCtx.CurrentToken == keyVal) {
-				leafRefTarget = model.NormalizePath(keyNode.LeafRefTarget)
-				leafRefRawPath = keyNode.LeafRefRawPath
-				expectingListKey = true
-			}
+			leafRefTarget = model.NormalizePath(keyNode.LeafRefTarget)
+			leafRefRawPath = keyNode.LeafRefRawPath
 		} else if expectingTypedKey {
 			if keyNode != nil && len(keyNode.Enums) > 0 {
-				// List key is a fixed enum/identityref (e.g. bgp afi-safi -> ipv4-unicast, ipv6-unicast, evpn).
 				listKeyEnumNode = keyNode
-				expectingListKey = true
 			} else {
-				// General YANG list key (e.g. ospf/instance/name, bgp/group/group-name, network-instance/name):
-				// query already-created instances scoped to enclosing ancestor keys!
 				leafRefTarget = model.NormalizePath(node.Path + "/" + node.Keys[0])
-				expectingListKey = true
 				res.IsListKeyLookup = true
 			}
 		}
@@ -259,7 +194,7 @@ func resolveActiveContext(cliCtx model.CLIContext, schema model.SchemaIndex) res
 	// 3. Heuristic fallback when schema is nil or omits a leafref annotation.
 	if leafRefTarget == "" && listKeyEnumNode == nil {
 		var heuristicIsListKey bool
-		leafRefTarget, expectingListKey, heuristicIsListKey = inferHeuristicLeafRef(res.SchemaPath, norm, cliCtx, isReadOnlyMode)
+		leafRefTarget, _, heuristicIsListKey = inferHeuristicLeafRef(res.SchemaPath, norm, cliCtx, isReadOnlyMode)
 		if heuristicIsListKey {
 			res.IsListKeyLookup = true
 		}
@@ -282,25 +217,7 @@ func resolveActiveContext(cliCtx model.CLIContext, schema model.SchemaIndex) res
 		res.ViewKind = HUDViewEnumOrConstraint
 	}
 
-	// Determine live filter token (only when user is typing a value/key or partial child keyword).
-	if childFilter != "" {
-		res.FilterToken = childFilter
-	} else if !cliCtx.TrailingSpace && cliCtx.CurrentToken != "" {
-		lastSeg := lastPathSegment(res.SchemaPath)
-		if len(norm.Values) > 0 && norm.Values[len(norm.Values)-1] == cliCtx.CurrentToken {
-			res.FilterToken = cliCtx.CurrentToken
-		} else if expectingListKey && norm.KeyValues != nil && node != nil && norm.KeyValues[node.Name] == cliCtx.CurrentToken {
-			res.FilterToken = cliCtx.CurrentToken
-		} else if expectingListKey && norm.KeyValues != nil && norm.KeyValues[lastSeg] == cliCtx.CurrentToken {
-			res.FilterToken = cliCtx.CurrentToken
-		} else if (leafRefTarget != "" || res.ViewKind == HUDViewEnumOrConstraint) && cliCtx.CurrentToken != lastSeg && cliCtx.CurrentToken != "[" && cliCtx.CurrentToken != "]" {
-			// Handles partial tokens after leaf/list keywords when schema didn't classify them yet.
-			if len(cliCtx.Tokens) >= 2 {
-				res.FilterToken = cliCtx.CurrentToken
-			}
-		}
-	}
-
+	res.FilterToken = walk.PartialToken
 	return res
 }
 

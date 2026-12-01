@@ -26,49 +26,20 @@ type NormalizedPath struct {
 	Values []string
 }
 
-// knownSingleKeyLists is the heuristic set of standard SR Linux YANG list names
-// used when SchemaIndex is nil or lacks a given subtree.
-var knownSingleKeyLists = map[string]bool{
-	"interface":         true,
-	"subinterface":      true,
-	"address":           true,
-	"network-instance":  true,
-	"instance":          true,
-	"group":             true,
-	"neighbor":          true,
-	"policy":            true,
-	"statement":         true,
-	"prefix-set":        true,
-	"community-set":     true,
-	"as-path-set":       true,
-	"tag-set":           true,
-	"route":             true,
-	"next-hop-group":    true,
-	"next-hop":          true,
-	"ipv4-filter":       true,
-	"ipv6-filter":       true,
-	"entry":             true,
-	"grpc-server":       true,
-	"tls-profile":       true,
-	"user":              true,
-	"role":              true,
-	"tunnel-interface":  true,
-	"vxlan-interface":   true,
-	"bgp-vpn-instance":  true,
-	"bgp-evpn-instance": true,
-	"peer":              true,
-	"area":              true,
-	"vrrp-group":        true,
-	"server":            true,
-	"application":       true,
-	"component":         true,
-	"card":              true,
-	"mda":               true,
-	"port":              true,
-	"fan-tray":          true,
-	"power-supply":      true,
-	"cpm":               true,
-	"fabric":            true,
+// knownExtraSingleKeyLists covers additional SR Linux hardware/platform list names
+// beyond model.DefaultListPrimaryKey when SchemaIndex is unavailable.
+var knownExtraSingleKeyLists = map[string]bool{
+	"fan-tray":     true,
+	"power-supply": true,
+	"cpm":          true,
+	"fabric":       true,
+}
+
+func isKnownSingleKeyList(seg string) bool {
+	if _, ok := model.DefaultListPrimaryKey(seg); ok {
+		return true
+	}
+	return knownExtraSingleKeyLists[seg]
 }
 
 // knownMultiKeyLists maps multi-key SR Linux list names to their secondary named key leaves.
@@ -222,7 +193,7 @@ func normalizeTokens(tokens []Token, schema model.SchemaIndex, blockOnly bool) N
 			continue
 		}
 
-		if knownSingleKeyLists[seg] {
+		if isKnownSingleKeyList(seg) {
 			if i < len(tokens) && !isStructuralDelimiter(tokens[i]) {
 				keyVal := tokens[i].Text
 				concreteParts = append(concreteParts, keyVal)
