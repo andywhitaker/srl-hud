@@ -845,3 +845,36 @@ func TestLiveSRLinuxModels(t *testing.T) {
 		}
 	}
 }
+
+func TestIndexSearch(t *testing.T) {
+	idx := &Index{
+		nodes: map[string]*model.SchemaNode{
+			"/interface/admin-state": {
+				Path: "/interface/admin-state", Name: "admin-state", Kind: model.NodeKindLeaf, Config: true,
+				Description: "Configurable administrative state of the interface",
+			},
+			"/network-instance/protocols/bgp/graceful-restart": {
+				Path: "/network-instance/protocols/bgp/graceful-restart", Name: "graceful-restart", Kind: model.NodeKindContainer, Config: true,
+				Description: "BGP graceful restart parameters",
+			},
+			"/system/lldp/hold-multiplier": {
+				Path: "/system/lldp/hold-multiplier", Name: "hold-multiplier", Kind: model.NodeKindLeaf, Config: true,
+				Description: "LLDP TTL multiplier",
+			},
+		},
+		rootChildren: []string{"/interface/admin-state"},
+	}
+
+	res := idx.Search("graceful", 10)
+	if len(res) != 1 || res[0].Path != "/network-instance/protocols/bgp/graceful-restart" {
+		t.Fatalf("Search(graceful) = %+v, want graceful-restart", res)
+	}
+	res = idx.Search("lldp hold", 10)
+	if len(res) != 1 || res[0].Path != "/system/lldp/hold-multiplier" {
+		t.Fatalf("Search(lldp hold) = %+v, want hold-multiplier", res)
+	}
+	res = idx.Search("grcfl", 10) // subsequence fuzzy match
+	if len(res) == 0 || res[0].Name != "graceful-restart" {
+		t.Fatalf("Search(grcfl) fuzzy match = %+v", res)
+	}
+}

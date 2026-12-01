@@ -8,9 +8,13 @@ On-box contextual HUD and click-to-inspect YANG X-Ray TUI wrapper for Nokia SR L
 
 - **Native `sr_cli` PTY wrapper**: Full interactive `sr_cli` experience (tab completion, `?`, history, paging, colors, resizing, and width-aware mid-token soft-wrap handling) with `TERM=xterm-256color` inside the child PTY.
 - **Click-to-Inspect YANG X-Ray + Back History**: Click any line or token in `info`, `info flat`, `show`, or prompt headers to inspect its compiled SR Linux YANG schema node — path, module, config/state badge, full description, type/enums/ranges/defaults, `must`/`when` constraints, `leafref` target, live operational/running value, referenced object preview, and OSC 52 copyable gNMI path. Follow `LeafRef →` links or inspect child nodes and step backward via `Backspace` or clicking `[← Back]`.
-- **Realtime gNMI `Subscribe` Live State Cards**: Automatically streams live operational telemetry at the top of **Context Overview** (with an emerald `● LIVE` badge) when navigating into an interface or BGP context, canceling streams cleanly when leaving context or collapsing the HUD:
+- **Realtime gNMI `Subscribe` Live State Cards**: Automatically streams live operational telemetry at the top of **Context Overview** (with an emerald `● LIVE` badge) when navigating into an interface, VRF/network-instance, or BGP context, canceling streams cleanly when leaving context or collapsing the HUD:
   - **Live Interface Card**: Oper/admin state badges, speed, MTU, description, live Rx/Tx throughput (`bps`/`kbps`/`Mbps`/`Gbps`), highlighted error/discard counters, and LLDP neighbors.
+  - **Live VRF Card**: Network-instance type, oper state, Router-ID, active protocols, and bound subinterfaces with live status dots & IPv4 addresses.
   - **Live BGP Card**: Local AS, Router-ID, and a compact color-coded neighbor table (session status dot, peer address, peer AS, session state, and `rx/tx` route counts).
+- **Instant Fuzzy YANG Search (`F6` or `/` in HUD)**: Search all 18,448+ indexed SR Linux YANG paths and descriptions locally in `<1ms` — press `Enter` to open in YANG X-Ray or `Tab` to insert the CLI path straight into `sr_cli`.
+- **Live `enum` & Constraints Card**: Typing non-`leafref` leaves (like `admin-state `, `type `, `mtu `) surfaces valid enum choices (with `(default)` badged and `Alt+1..9` / click insertion) plus range, units, pattern, and description with zero network calls.
+- **Instant Post-Commit Refresh**: Automatically invalidates caches and refreshes HUD views the moment `* candidate` commits cleanly (`Dirty: true → false`).
 - **Live Contextual Right HUD**: Automatically follows your active `sr_cli` prompt context and typed command:
   - **Interface / Subinterface `leafref` helper**: Live interface & subinterface table showing oper status, IPv4/IPv6 addresses, descriptions, and `[FREE]` vs bound network-instance badges (`[default]`, `[vrf-cust]`).
   - **Routing Policy `leafref` preview**: Lists policies with inline statement matches (including resolved `prefix-set` CIDRs) and actions (`accept`/`reject`/modifications).
@@ -30,6 +34,7 @@ On-box contextual HUD and click-to-inspect YANG X-Ray TUI wrapper for Nokia SR L
 | `F3` | Toggle mouse capture on/off (native `Shift+Drag` copy/paste always works) |
 | `F4` (or click footer `YANG-only`/`gNMI ✓`) | Open in-TUI gNMI login modal (in-memory credentials only) |
 | `F5` (or `r` in HUD) | Refresh live gNMI data and restart active realtime stream |
+| `F6` (or `/` in HUD) | Open instant fuzzy YANG schema search (`Enter` X-Ray, `Tab` insert path) |
 | `Alt+-` / `Alt+=` (or `Alt+,` / `Alt+.`) | Narrow / widen right HUD panel by 4 columns |
 | Drag vertical divider (`┃`) | Resize CLI vs. HUD split width smoothly with the mouse |
 | `Alt+1` .. `Alt+9` | Insert candidate 1..9 directly into `sr_cli` while typing |

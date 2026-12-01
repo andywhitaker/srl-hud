@@ -132,6 +132,10 @@ type SchemaIndex interface {
 	// ResolveLeafRef returns the target SchemaNode referenced by node.LeafRefTarget.
 	ResolveLeafRef(node *SchemaNode) (*SchemaNode, bool)
 
+	// Search performs fast local fuzzy/substring search across indexed YANG paths and descriptions,
+	// returning up to limit best-matching SchemaNodes.
+	Search(query string, limit int) []*SchemaNode
+
 	// Stats returns summary metadata about the indexed YANG schema.
 	Stats() SchemaStats
 }

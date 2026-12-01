@@ -92,6 +92,7 @@ const (
 	HUDViewInterfaceLeafRef
 	HUDViewPolicyLeafRef
 	HUDViewGenericLeafRef
+	HUDViewEnumOrConstraint
 )
 
 // Layout holds the computed pane dimensions for a given terminal size.

@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 	"time"
 
 	"srl-hud/internal/model"
@@ -189,6 +190,109 @@ func (idx *Index) ResolveLeafRef(node *model.SchemaNode) (*model.SchemaNode, boo
 		return nil, false
 	}
 	return idx.Lookup(node.LeafRefTarget)
+}
+
+// Search performs fast local fuzzy/substring search across all indexed YANG paths,
+// names, and descriptions, returning up to limit best-matching SchemaNodes.
+func (idx *Index) Search(query string, limit int) []*model.SchemaNode {
+	if idx == nil || len(idx.nodes) == 0 {
+		return nil
+	}
+	if limit <= 0 {
+		limit = 25
+	}
+	q := strings.ToLower(strings.TrimSpace(query))
+	if q == "" {
+		children := idx.Children("/")
+		if len(children) > limit {
+			children = children[:limit]
+		}
+		return children
+	}
+
+	terms := strings.Fields(q)
+	type scored struct {
+		node  *model.SchemaNode
+		score int
+	}
+	var matches []scored
+
+	for _, n := range idx.nodes {
+		if n == nil || n.Path == "" {
+			continue
+		}
+		lowerName := strings.ToLower(n.Name)
+		lowerPath := strings.ToLower(n.Path)
+		lowerDesc := strings.ToLower(n.Description)
+
+		score := 0
+		matchedAll := true
+		for _, term := range terms {
+			switch {
+			case lowerName == term:
+				score += 1000
+			case strings.HasPrefix(lowerName, term):
+				score += 500
+			case strings.Contains(lowerName, term):
+				score += 320
+			case strings.Contains(lowerPath, term):
+				score += 220
+			case strings.Contains(lowerDesc, term):
+				score += 60
+			case len(terms) == 1 && isSubsequence(term, lowerName):
+				score += 140
+			case len(terms) == 1 && isSubsequence(term, lowerPath):
+				score += 80
+			default:
+				matchedAll = false
+			}
+			if !matchedAll {
+				break
+			}
+		}
+		if !matchedAll {
+			continue
+		}
+		// Exact full-query bonus and gentle preference for shallower paths & containers/lists/leaves.
+		if lowerPath == q || strings.HasSuffix(lowerPath, "/"+q) {
+			score += 600
+		}
+		depth := strings.Count(n.Path, "/")
+		score -= depth * 6
+		matches = append(matches, scored{node: n, score: score})
+	}
+
+	sort.Slice(matches, func(i, j int) bool {
+		if matches[i].score != matches[j].score {
+			return matches[i].score > matches[j].score
+		}
+		if len(matches[i].node.Path) != len(matches[j].node.Path) {
+			return len(matches[i].node.Path) < len(matches[j].node.Path)
+		}
+		return matches[i].node.Path < matches[j].node.Path
+	})
+
+	if len(matches) > limit {
+		matches = matches[:limit]
+	}
+	out := make([]*model.SchemaNode, len(matches))
+	for i, m := range matches {
+		out[i] = m.node
+	}
+	return out
+}
+
+func isSubsequence(needle, haystack string) bool {
+	if len(needle) == 0 || len(needle) > len(haystack) {
+		return false
+	}
+	ni := 0
+	for hi := 0; hi < len(haystack) && ni < len(needle); hi++ {
+		if haystack[hi] == needle[ni] {
+			ni++
+		}
+	}
+	return ni == len(needle)
 }
 
 // Stats returns summary metadata about the indexed YANG schema.

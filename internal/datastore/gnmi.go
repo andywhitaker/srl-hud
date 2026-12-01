@@ -1711,7 +1711,7 @@ func formatAnyConcise(v any) string {
 	case nil:
 		return ""
 	case string:
-		return val
+		return stripModulePrefix(val)
 	case bool:
 		return strconv.FormatBool(val)
 	case float64:
@@ -1726,32 +1726,48 @@ func formatAnyConcise(v any) string {
 	case float32:
 		return strconv.FormatFloat(float64(val), 'f', -1, 32)
 	case []any:
-		parts := make([]string, 0, len(val))
+		if len(val) == 0 {
+			return "[]"
+		}
+		if scalars, ok := formatScalarSlice(val); ok {
+			return "[" + strings.Join(scalars, ", ") + "]"
+		}
+		// Array of structured objects: render cleanly as SR Linux-style indented lines.
+		var lines []string
 		for _, item := range val {
-			if s := formatAnyConcise(item); s != "" {
-				parts = append(parts, s)
+			if m, ok := item.(map[string]any); ok {
+				if sub := formatObjectPreview(m); len(sub) > 0 {
+					if len(lines) > 0 {
+						lines = append(lines, "---")
+					}
+					lines = append(lines, sub...)
+				}
+			} else if s := formatAnyConcise(item); s != "" {
+				lines = append(lines, s)
 			}
 		}
-		return "[" + strings.Join(parts, ", ") + "]"
+		if len(lines) > 0 {
+			return strings.Join(capPreviewLines(lines), "\n")
+		}
+		return "[]"
 	case map[string]any:
 		// If a single leaf is wrapped in a single-key map (e.g. {"oper-state": "up"}), unwrap it.
 		if len(val) == 1 {
 			for _, inner := range val {
 				switch inner.(type) {
-				case string, bool, float64, int64, uint64, []any:
+				case string, bool, float64, int64, uint64:
 					return formatAnyConcise(inner)
+				case []any:
+					if scalars, ok := formatScalarSlice(inner.([]any)); ok {
+						return "[" + strings.Join(scalars, ", ") + "]"
+					}
 				}
 			}
 		}
-		b, err := json.Marshal(val)
-		if err != nil {
-			return fmt.Sprintf("%v", val)
+		if lines := formatObjectPreview(val); len(lines) > 0 {
+			return strings.Join(lines, "\n")
 		}
-		s := string(b)
-		if len(s) > 240 {
-			return s[:237] + "..."
-		}
-		return s
+		return "{}"
 	default:
 		return fmt.Sprintf("%v", val)
 	}

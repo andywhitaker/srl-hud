@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/base64"
 	"fmt"
+	"sort"
 	"strings"
 	"sync"
 	"testing"
@@ -223,6 +224,27 @@ func (s *mockSchemaIndex) ResolveLeafRef(node *model.SchemaNode) (*model.SchemaN
 		return nil, false
 	}
 	return s.Lookup(node.LeafRefTarget)
+}
+
+func (s *mockSchemaIndex) Search(query string, limit int) []*model.SchemaNode {
+	if limit <= 0 {
+		limit = 25
+	}
+	q := strings.ToLower(strings.TrimSpace(query))
+	var out []*model.SchemaNode
+	for _, n := range s.nodes {
+		if n == nil {
+			continue
+		}
+		if q == "" || strings.Contains(strings.ToLower(n.Path), q) || strings.Contains(strings.ToLower(n.Description), q) {
+			out = append(out, n)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Path < out[j].Path })
+	if len(out) > limit {
+		out = out[:limit]
+	}
+	return out
 }
 
 func (s *mockSchemaIndex) Stats() model.SchemaStats {
@@ -2062,5 +2084,140 @@ func TestDatastoreModeAwarenessStateRunningCandidate(t *testing.T) {
 	xrayView := parser.StripANSI(m.View())
 	if !strings.Contains(xrayView, "State value:") {
 		t.Fatalf("expected X-Ray in state mode to label 'State value:', got:\n%s", xrayView)
+	}
+}
+
+func TestFuzzyYANGSearchEnumCardPostCommitAndLiveVRF(t *testing.T) {
+	dp := newMockDataProvider()
+	var invalidateCalls int
+	dp.stateValues["/interface[name=ethernet-1/1]"] = "admin-state enable\ndescription \"Uplink to spine1\"\nsubinterface 0\n  admin-state enable"
+
+	niCh := make(chan model.LiveUpdate, 4)
+	dp.watchFn = func(ctx context.Context, target model.WatchTarget) (<-chan model.LiveUpdate, error) {
+		if target.Kind == model.WatchNetworkInstance {
+			niCh <- model.LiveUpdate{
+				Target: target,
+				Synced: true,
+				NetworkInstance: &model.LiveNetworkInstanceState{
+					Name:        target.NetworkInstance,
+					Type:        "ip-vrf",
+					AdminState:  "enable",
+					OperState:   "up",
+					RouterID:    "10.255.100.1",
+					Description: "Customer A L3 VRF",
+					Protocols:   []string{"BGP"},
+					Interfaces: []model.LiveNIInterface{
+						{Name: "ethernet-1/3.100", OperState: "down", IPv4: "192.168.100.1/24"},
+						{Name: "lo0.0", OperState: "up", IPv4: "10.255.100.1/32"},
+					},
+				},
+			}
+			close(niCh)
+			return niCh, nil
+		}
+		ch := make(chan model.LiveUpdate)
+		close(ch)
+		return ch, nil
+	}
+
+	m, err := NewModel(Config{
+		Schema:         newMockSchema(),
+		Data:           dp,
+		InitialHUDOpen: true,
+		ColorMode:      "256",
+	})
+	if err != nil {
+		t.Fatalf("NewModel: %v", err)
+	}
+	m.Update(tea.WindowSizeMsg{Width: 140, Height: 40})
+
+	var sent bytes.Buffer
+	m.SetInputWriter(func(b []byte) error {
+		sent.Write(b)
+		return nil
+	})
+
+	// 1. F6 opens YANG Search; typing filters results; Tab inserts CLI path; Enter opens X-Ray.
+	m.Update(tea.KeyMsg{Type: tea.KeyF6})
+	if !m.SearchOpen() {
+		t.Fatalf("expected F6 to open YANG search")
+	}
+	for _, r := range "import-policy" {
+		m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{r}})
+	}
+	searchView := parser.StripANSI(m.View())
+	if !strings.Contains(searchView, "YANG SCHEMA SEARCH") || !strings.Contains(searchView, "import-policy") {
+		t.Fatalf("expected search view to show import-policy result:\n%s", searchView)
+	}
+	m.Update(tea.KeyMsg{Type: tea.KeyTab})
+	if m.SearchOpen() {
+		t.Fatalf("expected Tab to close search")
+	}
+	if !strings.Contains(sent.String(), "/ network-instance protocols bgp group import-policy ") {
+		t.Fatalf("Tab inserted %q, want CLI path", sent.String())
+	}
+
+	// Open search again and press Enter -> opens in X-Ray.
+	m.Update(tea.KeyMsg{Type: tea.KeyF6})
+	for _, r := range "admin-state" {
+		m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{r}})
+	}
+	m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	if m.SearchOpen() || m.ActiveTab() != HUDTabXRay || m.XRayNode() == nil || m.XRayNode().Name != "admin-state" {
+		t.Fatalf("expected Enter in search to open admin-state in X-Ray, got tab=%v node=%+v", m.ActiveTab(), m.XRayNode())
+	}
+
+	// 2. Live enum card: typing `admin-state ` shows [1] enable (default) / [2] disable and Alt+1 inserts `enable `.
+	m.activeTab = HUDTabContext
+	sent.Reset()
+	m.FeedVTOutput([]byte("\x1b[2J\x1b[H--{ * candidate shared default }--[ interface ethernet-1/1 ]--\r\nA:root@leaf1# admin-state "))
+	runCmd(m, m.EvaluateContextNow())
+	if m.ActiveView() != HUDViewEnumOrConstraint {
+		t.Fatalf("expected HUDViewEnumOrConstraint for admin-state, got %v", m.ActiveView())
+	}
+	enumView := parser.StripANSI(m.View())
+	for _, want := range []string{"VALID VALUES (enum)", "[1] enable", "(default)", "[2] disable"} {
+		if !strings.Contains(enumView, want) {
+			t.Errorf("enum card missing %q:\n%s", want, enumView)
+		}
+	}
+	m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'1'}, Alt: true})
+	if sent.String() != "enable " {
+		t.Fatalf("Alt+1 in enum view injected %q, want %q", sent.String(), "enable ")
+	}
+
+	// 3. Instant post-commit refresh (Dirty: true -> false) + Live VRF card inside /network-instance vrf-cust.
+	m.ifacesFetchedAt = time.Now()
+	m.FeedVTOutput([]byte("\x1b[2J\x1b[H--{ candidate shared default }--[ network-instance vrf-cust ]--\r\nA:root@leaf1# "))
+	cmd := m.EvaluateContextNow()
+	if !m.ifacesFetchedAt.IsZero() {
+		t.Fatalf("expected Dirty true->false transition to invalidate interface cache timestamp")
+	}
+	_ = invalidateCalls
+	// Pump one watch update from niCh manually.
+	runCmd(m, cmd)
+	if m.ActiveWatchTarget().Kind != model.WatchNetworkInstance || m.ActiveWatchTarget().NetworkInstance != "vrf-cust" {
+		t.Fatalf("expected WatchNetworkInstance(vrf-cust), got %+v", m.ActiveWatchTarget())
+	}
+	if m.LiveNetworkInstance() == nil {
+		t.Fatalf("expected LiveNetworkInstance snapshot to be populated")
+	}
+	vrfView := parser.StripANSI(m.View())
+	for _, want := range []string{"LIVE VRF (vrf-cust)", "● LIVE", "ip-vrf", "10.255.100.1", "BGP", "lo0.0"} {
+		if !strings.Contains(vrfView, want) {
+			t.Errorf("VRF live card missing %q:\n%s", want, vrfView)
+		}
+	}
+
+	// 4. Multi-line X-Ray structured value renders cleanly as syntax-accented block (no raw JSON).
+	m.activeTab = HUDTabXRay
+	m.xrayDatastore = model.DatastoreRunning
+	m.xrayStateValue = "admin-state enable\ndescription \"Uplink to spine1\"\nsubinterface 0\n  admin-state enable"
+	m.xrayStateLoading = false
+	structuredView := parser.StripANSI(m.View())
+	for _, want := range []string{"RUNNING CFG", "admin-state enable", "subinterface 0"} {
+		if !strings.Contains(structuredView, want) {
+			t.Errorf("structured X-Ray block missing %q:\n%s", want, structuredView)
+		}
 	}
 }

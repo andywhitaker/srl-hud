@@ -59,8 +59,11 @@ func ResolveClickedLineWithWidth(lines []string, clickedRow int, clickedCol int,
 		return resolveInfoFlatClick(rawLine, target.ClickedWord, schema)
 	}
 
-	// 4. Determine enclosing command above clickedRow to distinguish "show" output from "info" blocks.
+	// 4. Determine enclosing command above clickedRow to distinguish "show" output, "?" help output, and "info" blocks.
 	encCmd, encHeader, foundEnc := findEnclosingCommand(lines, clickedRow-1, paneWidth)
+	if helpTarget, handled := resolveHelpOutputClick(lines, clickedRow, paneWidth, rawLine, target.ClickedWord, ctx, encHeader, foundEnc, schema); handled {
+		return helpTarget
+	}
 	if foundEnc && strings.HasPrefix(strings.TrimSpace(encCmd), "show") {
 		return resolveShowClick(rawLine, target.ClickedWord, encCmd, encHeader, schema)
 	}
@@ -81,6 +84,156 @@ func isFlatCommandLine(trimmed string) bool {
 		strings.HasPrefix(trimmed, "delete /") ||
 		trimmed == "set /" ||
 		trimmed == "delete /"
+}
+
+var (
+	// Matches SR Linux interactive '?' help section headers, which may appear standalone
+	// ("Local commands:") or glued directly onto the prompt line ("A:root@leaf1#Local commands:",
+	// "A:root@leaf1# group SPINES Local commands:").
+	helpSectionHeaderRe = regexp.MustCompile(`(?i)(?:^|#\s*|\s)(Local commands|Context commands|Global commands|Built-in commands|Output modifiers|Arguments|Possible completions):?\s*$`)
+	helpFooterNoteRe    = regexp.MustCompile(`^\*{3}\s+.*\s+\*{3}$`)
+)
+
+// resolveHelpOutputClick detects clicks inside SR Linux interactive '?' help output
+// ("Local commands:" / "Global commands:" tables). For Local/Context command entries it extracts
+// the clean YANG option keyword (stripping trailing '*' and ignoring description prose, even if
+// the user clicked the description text or a wrapped continuation line) and resolves it cleanly
+// against the enclosing CLI context + schema. For Global commands, headers, or footer notices it
+// returns (empty, true) so help prose is never misinterpreted as an info block.
+func resolveHelpOutputClick(
+	lines []string,
+	clickedRow int,
+	paneWidth int,
+	rawLine string,
+	clickedWord string,
+	ctx model.CLIContext,
+	encHeader srlHeaderInfo,
+	foundEnc bool,
+	schema model.SchemaIndex,
+) (model.ClickedTarget, bool) {
+	trimmed := strings.TrimSpace(rawLine)
+	if helpFooterNoteRe.MatchString(trimmed) {
+		return model.ClickedTarget{RawLine: rawLine, ClickedWord: clickedWord, Source: model.ClickSourceUnknown}, true
+	}
+
+	// Scan upward from clickedRow to the nearest prompt/header to see if we are inside a '?' help block.
+	sectionKind := ""
+	sectionRow := -1
+	var cmdPrefixBeforeHelp string
+	var helpHeader srlHeaderInfo
+	foundHelpHeader := false
+
+	for r := clickedRow; r >= 0; r-- {
+		line := StripANSI(lines[r])
+		if m := helpSectionHeaderRe.FindStringSubmatchIndex(line); m != nil {
+			sectionKind = strings.ToLower(strings.TrimSpace(line[m[2]:m[3]]))
+			sectionRow = r
+			// Check if the prompt was glued on the same line (e.g. "A:root@leaf1#Local commands:" or
+			// "A:root@leaf1# group SPINES Local commands:").
+			if hashIdx := strings.IndexByte(line, '#'); hashIdx >= 0 && hashIdx < m[2] {
+				cmdPrefixBeforeHelp = strings.TrimSpace(line[hashIdx+1 : m[2]])
+				if hdr, ok := findHeaderDirectlyAbove(lines, r-1, paneWidth); ok {
+					helpHeader = hdr
+					foundHelpHeader = true
+				}
+			} else if r > 0 {
+				if hdr, ok := findHeaderDirectlyAbove(lines, r-1, paneWidth); ok {
+					helpHeader = hdr
+					foundHelpHeader = true
+				}
+			}
+			break
+		}
+		if r < clickedRow {
+			if _, _, _, _, isCmd := parseSRLCmdPrompt(line); isCmd {
+				return model.ClickedTarget{}, false
+			}
+			if _, _, isHdr := parseWrappedSRLHeaderAt(lines, r, paneWidth); isHdr {
+				return model.ClickedTarget{}, false
+			}
+		}
+	}
+
+	if sectionKind == "" {
+		return model.ClickedTarget{}, false
+	}
+
+	empty := model.ClickedTarget{RawLine: rawLine, ClickedWord: clickedWord, Source: model.ClickSourceUnknown}
+
+	// Clicking the header line itself, or anything under non-YANG global/built-in/modifier sections,
+	// should cleanly do nothing instead of producing a bogus path.
+	if clickedRow == sectionRow {
+		return empty, true
+	}
+	if sectionKind != "local commands" && sectionKind != "context commands" && sectionKind != "possible completions" {
+		return empty, true
+	}
+
+	// Find the option line owning clickedRow. In SR Linux '?' output, option names sit at ~2-space
+	// indentation ("  admin-state*   Description...") while wrapped descriptions sit at >=10 spaces.
+	optionRow := clickedRow
+	for optionRow > sectionRow {
+		cand := StripANSI(lines[optionRow])
+		if strings.TrimSpace(cand) == "" {
+			return empty, true
+		}
+		indent := len(cand) - len(strings.TrimLeft(cand, " "))
+		if indent < 10 {
+			break
+		}
+		optionRow--
+	}
+	if optionRow <= sectionRow {
+		return empty, true
+	}
+
+	optLine := StripANSI(lines[optionRow])
+	optFields := strings.Fields(optLine)
+	if len(optFields) == 0 {
+		return empty, true
+	}
+	optName := strings.TrimRight(optFields[0], "*?:,")
+	if optName == "" || strings.HasPrefix(optName, "<") || !looksLikeSchemaKeyword(optName) {
+		return empty, true
+	}
+
+	// Determine the enclosing context path (header above '?' + any typed command prefix before '?').
+	var basePath []string
+	if foundHelpHeader {
+		basePath = append([]string(nil), helpHeader.PromptPath...)
+	} else if foundEnc {
+		basePath = append([]string(nil), encHeader.PromptPath...)
+	} else {
+		basePath = append([]string(nil), ctx.PromptPath...)
+	}
+
+	if cmdPrefixBeforeHelp != "" {
+		toks, _ := Tokenize(cmdPrefixBeforeHelp)
+		_, resolved := resolveActivePath(basePath, toks)
+		basePath = resolved
+	}
+
+	fullSegs := append(basePath, optName)
+	norm := NormalizeSegmentsToSchema(fullSegs, schema)
+
+	// Only surface the click if the option actually resolves to a real YANG schema node
+	// (preventing CLI-only commands like "back", "exit", "list", "pwc" from polluting X-Ray).
+	if schema != nil {
+		if _, ok := schema.Lookup(norm.SchemaPath); !ok {
+			return empty, true
+		}
+	}
+
+	target := model.ClickedTarget{
+		RawLine:     rawLine,
+		ClickedWord: optName,
+		Source:      model.ClickSourceInfoBlock,
+	}
+	applyNormalized(&target, norm, optName)
+	// Do not treat English description text as a referenced value.
+	target.ReferencedValue = ""
+	target.ReferencedValues = nil
+	return target, true
 }
 
 func resolvePromptHeaderClick(rawLine string, clickedCol int, clickedWord string, hdr srlHeaderInfo, schema model.SchemaIndex) model.ClickedTarget {

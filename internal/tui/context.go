@@ -165,6 +165,14 @@ func resolveActiveContext(cliCtx model.CLIContext, schema model.SchemaIndex) res
 	res.ViewKind = classifyLeafRefView(leafRefTarget)
 	res.WatchTarget = detectWatchTarget(res.SchemaPath, norm.KeyValues)
 
+	// Activate live enum/constraints card when typing a non-leafref leaf that has enums,
+	// range/pattern constraints, default value, or units.
+	if res.ViewKind == HUDViewOverview && node != nil && node.IsLeaf() &&
+		(len(node.Enums) > 0 || node.Range != "" || node.Default != "" || node.Units != "" || len(node.Patterns) > 0) &&
+		(cliCtx.TrailingSpace || len(norm.Values) > 0 || (len(cliCtx.Tokens) > 0 && cliCtx.CurrentToken != node.Name)) {
+		res.ViewKind = HUDViewEnumOrConstraint
+	}
+
 	// Determine live filter token (only when user is typing a value/key, NOT when typing the schema keyword itself).
 	if !cliCtx.TrailingSpace && cliCtx.CurrentToken != "" {
 		lastSeg := lastPathSegment(res.SchemaPath)
@@ -174,7 +182,7 @@ func resolveActiveContext(cliCtx model.CLIContext, schema model.SchemaIndex) res
 			res.FilterToken = cliCtx.CurrentToken
 		} else if expectingListKey && norm.KeyValues != nil && norm.KeyValues[lastSeg] == cliCtx.CurrentToken {
 			res.FilterToken = cliCtx.CurrentToken
-		} else if leafRefTarget != "" && cliCtx.CurrentToken != lastSeg && cliCtx.CurrentToken != "[" && cliCtx.CurrentToken != "]" {
+		} else if (leafRefTarget != "" || res.ViewKind == HUDViewEnumOrConstraint) && cliCtx.CurrentToken != lastSeg && cliCtx.CurrentToken != "[" && cliCtx.CurrentToken != "]" {
 			// Handles partial tokens after leaf/list keywords when schema didn't classify them yet.
 			if len(cliCtx.Tokens) >= 2 {
 				res.FilterToken = cliCtx.CurrentToken

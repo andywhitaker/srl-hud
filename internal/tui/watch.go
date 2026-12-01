@@ -45,6 +45,15 @@ func detectWatchTarget(schemaPath string, keyValues map[string]string) model.Wat
 				NetworkInstance: ni,
 			}
 		}
+
+	case norm == "/network-instance" || strings.HasPrefix(norm, "/network-instance/"):
+		ni := strings.TrimSpace(keyValues["network-instance"])
+		if ni != "" && ni != "*" {
+			return model.WatchTarget{
+				Kind:            model.WatchNetworkInstance,
+				NetworkInstance: ni,
+			}
+		}
 	}
 	return model.WatchTarget{}
 }
@@ -129,6 +138,7 @@ func (m *Model) stopWatch() {
 	m.activeWatchTarget = model.WatchTarget{}
 	m.liveInterface = nil
 	m.liveBGP = nil
+	m.liveNI = nil
 	m.liveWatchErr = nil
 	m.liveWatchSynced = false
 }
@@ -155,6 +165,7 @@ func (m *Model) handleWatchUpdateMsg(msg watchUpdateMsg) (tea.Model, tea.Cmd) {
 			}
 			m.liveInterface = &cp
 			m.liveBGP = nil
+			m.liveNI = nil
 		}
 		if msg.update.BGP != nil {
 			cp := *msg.update.BGP
@@ -163,6 +174,19 @@ func (m *Model) handleWatchUpdateMsg(msg watchUpdateMsg) (tea.Model, tea.Cmd) {
 			}
 			m.liveBGP = &cp
 			m.liveInterface = nil
+			m.liveNI = nil
+		}
+		if msg.update.NetworkInstance != nil {
+			cp := *msg.update.NetworkInstance
+			if len(msg.update.NetworkInstance.Interfaces) > 0 {
+				cp.Interfaces = append([]model.LiveNIInterface(nil), msg.update.NetworkInstance.Interfaces...)
+			}
+			if len(msg.update.NetworkInstance.Protocols) > 0 {
+				cp.Protocols = append([]string(nil), msg.update.NetworkInstance.Protocols...)
+			}
+			m.liveNI = &cp
+			m.liveInterface = nil
+			m.liveBGP = nil
 		}
 	}
 	return m, waitForWatchUpdateCmd(msg.seq, msg.ctx, msg.ch)
@@ -346,6 +370,93 @@ func (m *Model) buildLiveBGPCardRows(w int) []hudRenderedRow {
 			// Line 2: indented state + rx/tx routes
 			add("  " + stateStyle.Render(stateLabel) + "  " +
 				m.styles.keyLabel.Render("rx/tx: ") + m.styles.codeText.Render(routesLabel))
+		}
+	}
+
+	return rows
+}
+
+// buildLiveNetworkInstanceCardRows renders the realtime LIVE VRF summary card at the top
+// of Context Overview when parked inside /network-instance <name>.
+func (m *Model) buildLiveNetworkInstanceCardRows(w int) []hudRenderedRow {
+	ni := m.liveNI
+	if ni == nil {
+		return nil
+	}
+	var rows []hudRenderedRow
+	add := func(text string) {
+		rows = append(rows, hudRenderedRow{text: text})
+	}
+
+	badgePlain := "● LIVE"
+	niName := emptyFallback(ni.Name, m.activeWatchTarget.NetworkInstance)
+	titlePlain := fmt.Sprintf("LIVE VRF (%s)", niName)
+	titleAvail := max(8, w-len(badgePlain)-1)
+	left := m.styles.sectionTitle.Render(truncatePlain(titlePlain, titleAvail))
+	right := m.styles.liveBadge.Render(badgePlain)
+	gap := w - lipgloss.Width(left) - lipgloss.Width(right)
+	if gap < 1 {
+		gap = 1
+	}
+	add(left + strings.Repeat(" ", gap) + right)
+
+	// Type + Oper/Admin state row.
+	operLow := strings.ToLower(strings.TrimSpace(ni.OperState))
+	operBadge := m.styles.statusDown.Render("✕ " + emptyFallback(ni.OperState, "down"))
+	if operLow == "up" {
+		operBadge = m.styles.statusUp.Render("● up")
+	}
+	var topParts []string
+	if strings.TrimSpace(ni.Type) != "" {
+		topParts = append(topParts, m.styles.keyLabel.Render("Type: ")+m.styles.badgeState.Render(ni.Type))
+	}
+	topParts = append(topParts, m.styles.keyLabel.Render("Oper: ")+operBadge)
+	add(strings.Join(topParts, "  "))
+
+	// Router-ID & active protocols.
+	var metaParts []string
+	if strings.TrimSpace(ni.RouterID) != "" {
+		metaParts = append(metaParts, m.styles.keyLabel.Render("RID: ")+m.styles.valueText.Render(ni.RouterID))
+	}
+	if len(ni.Protocols) > 0 {
+		metaParts = append(metaParts, m.styles.keyLabel.Render("Proto: ")+m.styles.codeText.Render(strings.Join(ni.Protocols, ",")))
+	}
+	if len(metaParts) > 0 {
+		add(strings.Join(metaParts, "  "))
+	}
+
+	if desc := strings.TrimSpace(ni.Description); desc != "" {
+		add(m.styles.keyLabel.Render("Desc: ") + m.styles.body.Render(truncatePlain(desc, max(8, w-6))))
+	}
+
+	// Bound subinterfaces summary.
+	if len(ni.Interfaces) == 0 {
+		add(m.styles.keyLabel.Render("Interfaces: ") + m.styles.muted.Render("none"))
+	} else {
+		add(m.styles.keyLabel.Render(fmt.Sprintf("Interfaces (%d):", len(ni.Interfaces))))
+		maxShow := min(len(ni.Interfaces), 6)
+		for i := 0; i < maxShow; i++ {
+			ifc := ni.Interfaces[i]
+			dot := "✕"
+			dotStyle := m.styles.statusDown
+			if strings.EqualFold(ifc.OperState, "up") {
+				dot = "●"
+				dotStyle = m.styles.statusUp
+			} else if ifc.OperState == "" {
+				dot = "•"
+				dotStyle = m.styles.muted
+			}
+			line := "  " + dotStyle.Render(dot) + " " + m.styles.valueText.Render(ifc.Name)
+			if ifc.IPv4 != "" {
+				avail := w - 4 - len(ifc.Name) - 1
+				if avail >= 6 {
+					line += " " + m.styles.muted.Render(truncatePlain(ifc.IPv4, avail))
+				}
+			}
+			add(line)
+		}
+		if len(ni.Interfaces) > maxShow {
+			add(m.styles.muted.Render(fmt.Sprintf("  ... (+%d more)", len(ni.Interfaces)-maxShow)))
 		}
 	}
 

@@ -105,8 +105,9 @@ type LeafRefCandidate struct {
 type WatchKind string
 
 const (
-	WatchInterface WatchKind = "interface"
-	WatchBGP       WatchKind = "bgp"
+	WatchInterface       WatchKind = "interface"
+	WatchBGP             WatchKind = "bgp"
+	WatchNetworkInstance WatchKind = "network-instance"
 )
 
 // WatchTarget identifies an SR Linux object or subtree to watch in realtime via gNMI Subscribe.
@@ -167,13 +168,34 @@ type LiveBGPState struct {
 	UpdatedAt        time.Time
 }
 
+// LiveNIInterface summarizes a subinterface bound to a network-instance.
+type LiveNIInterface struct {
+	Name      string
+	OperState string
+	IPv4      string
+}
+
+// LiveNetworkInstanceState holds realtime VRF / network-instance operational summary state.
+type LiveNetworkInstanceState struct {
+	Name        string
+	Type        string
+	AdminState  string
+	OperState   string
+	Description string
+	RouterID    string
+	Interfaces  []LiveNIInterface
+	Protocols   []string
+	UpdatedAt   time.Time
+}
+
 // LiveUpdate carries a snapshot update (or stream error) pushed by DataProvider.Watch.
 type LiveUpdate struct {
-	Target    WatchTarget
-	Interface *LiveInterfaceState
-	BGP       *LiveBGPState
-	Synced    bool
-	Err       error
+	Target          WatchTarget
+	Interface       *LiveInterfaceState
+	BGP             *LiveBGPState
+	NetworkInstance *LiveNetworkInstanceState
+	Synced          bool
+	Err             error
 }
 
 // DataProvider abstracts live SR Linux config/state queries (e.g. gNMI Unix socket,

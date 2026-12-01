@@ -93,11 +93,15 @@ type Model struct {
 	watchCancel       context.CancelFunc
 	liveInterface     *model.LiveInterfaceState
 	liveBGP           *model.LiveBGPState
+	liveNI            *model.LiveNetworkInstanceState
 	liveWatchErr      error
 	liveWatchSynced   bool
 
 	// Interactive F4 gNMI authentication modal state.
 	authModal authModalState
+
+	// Instant fuzzy YANG schema search state (F6 or '/' in HUD).
+	search searchState
 
 	// HUD navigation & scroll state.
 	selectedIdx       int
@@ -467,6 +471,11 @@ func (m *Model) handleKeyMsg(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return m.handleAuthModalKeyMsg(msg)
 	}
 
+	// 0b. When instant YANG schema search (F6 / '/') is open, capture typing/navigation cleanly.
+	if m.search.open {
+		return m.handleSearchKeyMsg(msg)
+	}
+
 	// 1. Always-intercepted global hotkeys (non-conflicting with sr_cli).
 	switch msg.Type {
 	case tea.KeyF2, tea.KeyCtrlBackslash:
@@ -500,6 +509,10 @@ func (m *Model) handleKeyMsg(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 
 	case tea.KeyF5:
 		return m, m.forceRefreshCmd()
+
+	case tea.KeyF6:
+		m.openSearch()
+		return m, nil
 	}
 
 	// Terminal-safe HUD width resize hotkeys:
@@ -592,6 +605,9 @@ func (m *Model) handleHUDKeyMsg(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 				return m, m.forceRefreshCmd()
 			case 'c':
 				return m, m.copyCurrentGNMIPathCmd()
+			case '/':
+				m.openSearch()
+				return m, nil
 			}
 		}
 	}
@@ -632,7 +648,7 @@ func (m *Model) activateSelectedHUDItem() (tea.Model, tea.Cmd) {
 	}
 
 	switch m.resolved.ViewKind {
-	case HUDViewInterfaceLeafRef, HUDViewPolicyLeafRef, HUDViewGenericLeafRef:
+	case HUDViewInterfaceLeafRef, HUDViewPolicyLeafRef, HUDViewGenericLeafRef, HUDViewEnumOrConstraint:
 		if val, ok := m.candidateValueAt(m.selectedIdx); ok {
 			m.injectIntoPTY(val + " ")
 			m.focus = FocusCLI
@@ -742,10 +758,12 @@ func (m *Model) handleMouseMsg(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 				return m, nil
 			}
 			if relX < 11 {
+				m.search.open = false
 				m.activeTab = HUDTabContext
 				return m, nil
 			}
 			if relX < 21 {
+				m.search.open = false
 				m.activeTab = HUDTabXRay
 				return m, nil
 			}
@@ -773,6 +791,7 @@ func (m *Model) handleMouseMsg(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 				return m, m.fetchPrefixSetsForSelectedPolicy()
 
 			case hudHitInspectSchema:
+				m.search.open = false
 				return m, m.inspectSchemaPath(hit.schemaPath)
 
 			case hudHitCopyGNMI:
@@ -1083,6 +1102,7 @@ func (m *Model) EvaluateContextNow() tea.Cmd {
 	prevTarget := m.resolved.LeafRefTarget
 	prevSchemaPath := m.resolved.SchemaPath
 	prevScopeKey := formatScopeKey(m.resolved.ScopeKeys)
+	prevDirty := m.cliCtx.Dirty
 
 	paneW := 0
 	if m.emu != nil {
@@ -1100,8 +1120,16 @@ func (m *Model) EvaluateContextNow() tea.Cmd {
 		m.contextScroll = 0
 	}
 
+	// Instant post-commit refresh: when the '*' dirty flag clears (Dirty: true -> false),
+	// immediately invalidate datastore caches and re-fetch so newly committed interfaces,
+	// VRFs, and routing policies appear right away without pressing F5.
+	committed := prevDirty && !m.cliCtx.Dirty
+	if committed {
+		m.invalidateDatastoreCaches()
+	}
+
 	var cmds []tea.Cmd
-	if cmd := m.fetchContextDataCmd(false); cmd != nil {
+	if cmd := m.fetchContextDataCmd(committed); cmd != nil {
 		cmds = append(cmds, cmd)
 	}
 	if cmd := m.syncWatchTarget(); cmd != nil {
@@ -1116,12 +1144,19 @@ func (m *Model) EvaluateContextNow() tea.Cmd {
 	return tea.Batch(cmds...)
 }
 
-func (m *Model) forceRefreshCmd() tea.Cmd {
+func (m *Model) invalidateDatastoreCaches() {
 	m.ifacesFetchedAt = time.Time{}
 	m.policiesFetchedAt = time.Time{}
 	m.genericFetchedAt = time.Time{}
 	m.prefixSets = make(map[string]*model.PrefixSetInfo)
 	m.prefixSetsLoading = make(map[string]bool)
+	if invalidator, ok := m.cfg.Data.(interface{ InvalidateCache() }); ok {
+		invalidator.InvalidateCache()
+	}
+}
+
+func (m *Model) forceRefreshCmd() tea.Cmd {
+	m.invalidateDatastoreCaches()
 	m.stopWatch()
 
 	var cmds []tea.Cmd
@@ -1303,6 +1338,29 @@ func (m *Model) visibleGenericCandidates() []model.LeafRefCandidate {
 	return filterGenericCandidates(m.genericItems, m.resolved.FilterToken)
 }
 
+func (m *Model) visibleEnumOptions() []string {
+	n := m.resolved.Node
+	if n == nil {
+		return nil
+	}
+	filter := strings.ToLower(strings.TrimSpace(m.resolved.FilterToken))
+	if len(n.Enums) > 0 {
+		out := make([]string, 0, len(n.Enums))
+		for _, e := range n.Enums {
+			if filter == "" || strings.Contains(strings.ToLower(e), filter) {
+				out = append(out, e)
+			}
+		}
+		return out
+	}
+	if n.Default != "" {
+		if filter == "" || strings.Contains(strings.ToLower(n.Default), filter) {
+			return []string{n.Default}
+		}
+	}
+	return nil
+}
+
 func (m *Model) visibleOverviewChildren() []*model.SchemaNode {
 	if m.cfg.Schema == nil {
 		return nil
@@ -1360,6 +1418,11 @@ func (m *Model) candidateValueAt(idx int) (string, bool) {
 		if idx < len(items) {
 			return items[idx].Value, true
 		}
+	case HUDViewEnumOrConstraint:
+		opts := m.visibleEnumOptions()
+		if idx < len(opts) {
+			return opts[idx], true
+		}
 	}
 	return "", false
 }
@@ -1372,6 +1435,8 @@ func (m *Model) currentListCount() int {
 		return len(m.visiblePolicies())
 	case HUDViewGenericLeafRef:
 		return len(m.visibleGenericCandidates())
+	case HUDViewEnumOrConstraint:
+		return len(m.visibleEnumOptions())
 	default:
 		return len(m.visibleOverviewChildren())
 	}
@@ -1435,6 +1500,12 @@ func (m *Model) LiveInterface() *model.LiveInterfaceState { return m.liveInterfa
 
 // LiveBGP returns the latest realtime LiveBGPState snapshot, if any.
 func (m *Model) LiveBGP() *model.LiveBGPState { return m.liveBGP }
+
+// LiveNetworkInstance returns the latest realtime LiveNetworkInstanceState snapshot, if any.
+func (m *Model) LiveNetworkInstance() *model.LiveNetworkInstanceState { return m.liveNI }
+
+// SearchOpen reports whether the instant YANG schema search view is currently open.
+func (m *Model) SearchOpen() bool { return m.search.open }
 
 // HUDWidthOverride returns the active user-resized HUD width override (0 = auto 38%).
 func (m *Model) HUDWidthOverride() int { return m.hudWidthOverride }

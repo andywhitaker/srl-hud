@@ -78,6 +78,10 @@ func (m *mockSchema) ResolveLeafRef(node *model.SchemaNode) (*model.SchemaNode, 
 	return m.Lookup(node.LeafRefTarget)
 }
 
+func (m *mockSchema) Search(query string, limit int) []*model.SchemaNode {
+	return nil
+}
+
 func (m *mockSchema) Stats() model.SchemaStats {
 	return model.SchemaStats{TotalNodes: len(m.nodes)}
 }
@@ -1255,5 +1259,47 @@ func TestExtractWordAtAndStripANSI(t *testing.T) {
 	}
 	if got := ExtractWordAt("address 2001:db8::1/127 {", 12); got != "2001:db8::1/127" {
 		t.Errorf("ExtractWordAt IPv6 = %q, want 2001:db8::1/127", got)
+	}
+}
+
+func TestResolveClickedLine_QuestionMarkHelpOutput(t *testing.T) {
+	schema := newMockSchema()
+	lines := []string{
+		"--{ + candidate shared default }--[ network-instance default protocols bgp ]--",
+		"A:root@leaf1#Local commands:",
+		"  autonomous-system* The global AS number of the BGP instance",
+		"  group             Peer group templates",
+		"  import-policy*",
+		"                    Apply an import policy to received BGP routes",
+		"  back              Return to previous context",
+		"Global commands:",
+		"  commit            Commit candidate changes",
+		"*** Not all commands are listed, press '?' again to see all options ***",
+		"--{ + candidate shared default }--[ network-instance default protocols bgp ]--",
+		"A:root@leaf1# ",
+	}
+	ctx := ParsePromptAndLine(lines, 11)
+
+	// 1. Clicking description prose on the right side of "  group   Peer group templates" resolves cleanly to /network-instance/protocols/bgp/group!
+	got := ResolveClickedLine(lines, 3, 28, ctx, schema)
+	if got.SchemaPath != "/network-instance/protocols/bgp/group" {
+		t.Fatalf("clicking description of 'group' -> SchemaPath=%q, want /network-instance/protocols/bgp/group (target=%+v)", got.SchemaPath, got)
+	}
+	if got.ReferencedValue != "" {
+		t.Fatalf("expected empty ReferencedValue on '?' help option, got %q", got.ReferencedValue)
+	}
+
+	// 2. Clicking a wrapped continuation line resolves to the owning option ("import-policy*" -> "import-policy")!
+	got = ResolveClickedLine(lines, 5, 30, ctx, schema)
+	if got.SchemaPath != "/network-instance/protocols/bgp/import-policy" {
+		t.Fatalf("clicking wrapped description of 'import-policy*' -> SchemaPath=%q, want /network-instance/protocols/bgp/import-policy", got.SchemaPath)
+	}
+
+	// 3. Clicking non-YANG CLI verb ("back"), Global command ("commit"), header ("Local commands:"), or footer ("*** ... ***") returns empty!
+	for _, row := range []int{1, 6, 7, 8, 9} {
+		g := ResolveClickedLine(lines, row, 4, ctx, schema)
+		if g.SchemaPath != "" || g.ReconstructedPath != "" {
+			t.Errorf("row %d (%q) should be ignored, got SchemaPath=%q Reconstructed=%q", row, lines[row], g.SchemaPath, g.ReconstructedPath)
+		}
 	}
 }

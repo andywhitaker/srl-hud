@@ -51,6 +51,8 @@ func (p *GNMIProvider) Watch(ctx context.Context, target model.WatchTarget) (<-c
 			p.runInterfaceWatch(ctx, normalized, ch)
 		case model.WatchBGP:
 			p.runBGPWatch(ctx, normalized, ch)
+		case model.WatchNetworkInstance:
+			p.runNetworkInstanceWatch(ctx, normalized, ch)
 		}
 	}()
 
@@ -67,10 +69,10 @@ func normalizeWatchTarget(target model.WatchTarget) (model.WatchTarget, error) {
 		}
 		out.InterfaceName = name
 		return out, nil
-	case model.WatchBGP:
+	case model.WatchBGP, model.WatchNetworkInstance:
 		ni := strings.TrimSpace(target.NetworkInstance)
 		if ni == "" {
-			return model.WatchTarget{}, fmt.Errorf("watch bgp target requires non-empty NetworkInstance")
+			return model.WatchTarget{}, fmt.Errorf("watch %s target requires non-empty NetworkInstance", target.Kind)
 		}
 		out.NetworkInstance = ni
 		return out, nil
