@@ -60,115 +60,355 @@ func (m *Model) renderHUD(width, height int) []string {
 	contentH := height - 2
 	innerW := max(10, width-2)
 
-	var contentRows []hudRenderedRow
-	if m.search.open {
-		contentRows = m.buildSearchRows(innerW)
-	} else if m.activeTab == HUDTabXRay {
-		contentRows = m.buildXRayRows(innerW)
-	} else {
-		switch m.resolved.ViewKind {
-		case HUDViewInterfaceLeafRef:
-			contentRows = m.buildInterfaceLeafRefRows(innerW)
-		case HUDViewPolicyLeafRef:
-			contentRows = m.buildPolicyLeafRefRows(innerW)
-		case HUDViewGenericLeafRef:
-			contentRows = m.buildGenericLeafRefRows(innerW)
-		case HUDViewEnumOrConstraint:
-			contentRows = m.buildEnumConstraintRows(innerW)
+	// Single-canvas overlays: F1 Help, F6 Search, and 2:X-Ray Inspector.
+	if m.helpOpen || m.search.open || m.activeTab == HUDTabXRay {
+		var contentRows []hudRenderedRow
+		switch {
+		case m.helpOpen:
+			contentRows = m.buildHelpRows(innerW)
+		case m.search.open:
+			contentRows = m.buildSearchRows(innerW)
 		default:
-			contentRows = m.buildOverviewRows(innerW)
+			contentRows = m.buildXRayRows(innerW)
 		}
-	}
 
-	// Keep selected candidate/child/search row scrolled into view when HUD is focused.
-	scroll := m.currentScrollOffset()
-	if m.search.open {
-		scroll = m.search.scroll
-		for rowIdx, r := range contentRows {
-			if r.hit.kind != hudHitNone && r.hit.index == m.search.selected {
-				if rowIdx < scroll {
-					scroll = rowIdx
-				} else if rowIdx >= scroll+contentH {
-					scroll = rowIdx - contentH + 1
+		scroll := m.currentScrollOffset()
+		if m.search.open {
+			scroll = m.search.scroll
+			for rowIdx, r := range contentRows {
+				if r.hit.kind != hudHitNone && r.hit.index == m.search.selected {
+					if rowIdx < scroll {
+						scroll = rowIdx
+					} else if rowIdx >= scroll+contentH {
+						scroll = rowIdx - contentH + 1
+					}
+					m.search.scroll = scroll
+					break
 				}
-				m.search.scroll = scroll
-				break
 			}
 		}
-	} else if m.activeTab == HUDTabContext && m.focus == FocusHUD {
-		for rowIdx, r := range contentRows {
-			if r.hit.kind != hudHitNone && r.hit.index == m.selectedIdx {
-				if rowIdx < scroll {
-					scroll = rowIdx
-				} else if rowIdx >= scroll+contentH {
-					scroll = rowIdx - contentH + 1
-				}
-				m.setCurrentScrollOffset(scroll)
-				break
-			}
-		}
-	}
-	maxScroll := max(0, len(contentRows)-contentH)
-	if scroll > maxScroll {
-		scroll = maxScroll
+		scroll = clampScrollOffset(scroll, len(contentRows), contentH)
 		if m.search.open {
 			m.search.scroll = scroll
 		} else {
 			m.setCurrentScrollOffset(scroll)
 		}
+
+		m.blitScrollableRows(lines, 2, contentH, width, innerW, contentRows, scroll, true)
+		return lines
+	}
+
+	// 1:Context — Fixed Two-Zone Calm Layout:
+	//   Top Zone:    Pinned Context Anchor (committed path, mode badge, & persistent Live Telemetry Card).
+	//   Bottom Zone: Adaptive Scrollable Drawer (CHILDREN when idle, unified INPUT ASSIST when typing).
+	topRows := m.buildContextTopZoneRows(innerW)
+	bottomRows := m.buildContextBottomZoneRows(innerW)
+
+	if len(bottomRows) == 0 {
+		scroll := clampScrollOffset(m.contextScroll, len(topRows), contentH)
+		m.contextScroll = scroll
+		m.blitScrollableRows(lines, 2, contentH, width, innerW, topRows, scroll, false)
+		return lines
+	}
+
+	// Budget Top Zone height so the Bottom Zone always has generous room and stays anchored.
+	maxTopH := max(3, contentH*48/100)
+	if contentH-maxTopH-1 < 5 && contentH > 8 {
+		maxTopH = contentH - 6
+	}
+	topH := min(len(topRows), maxTopH)
+	if topH < 1 {
+		topH = 1
+	}
+
+	// Blit Top Zone (non-scrolling spatial anchor).
+	for i := 0; i < topH && 2+i < height; i++ {
+		lines[2+i] = fitStyledLine(" "+topRows[i].text, width)
+		m.hudHits[2+i] = topRows[i].hit
+	}
+
+	sepRow := 2 + topH
+	if sepRow >= height {
+		return lines
+	}
+
+	// Zone separator: crisp accent line when Input Assist drawer is active, subtle rule for CHILDREN.
+	if m.resolved.ViewKind != HUDViewOverview {
+		lines[sepRow] = m.styles.zoneSeparator.Render(strings.Repeat("━", width))
+	} else {
+		lines[sepRow] = m.styles.subtleRule.Render(strings.Repeat("─", width))
+	}
+
+	bottomStart := sepRow + 1
+	bottomH := height - bottomStart
+	if bottomH <= 0 {
+		return lines
+	}
+
+	// Keep selected candidate/child row scrolled into view inside the Bottom Zone.
+	scroll := m.contextScroll
+	if m.focus == FocusHUD {
+		for rowIdx, r := range bottomRows {
+			if r.hit.kind != hudHitNone && r.hit.index == m.selectedIdx {
+				if rowIdx < scroll {
+					scroll = rowIdx
+				} else if rowIdx >= scroll+bottomH {
+					scroll = rowIdx - bottomH + 1
+				}
+				break
+			}
+		}
+	}
+	scroll = clampScrollOffset(scroll, len(bottomRows), bottomH)
+	m.contextScroll = scroll
+
+	m.blitScrollableRows(lines, bottomStart, bottomH, width, innerW, bottomRows, scroll, true)
+	return lines
+}
+
+func clampScrollOffset(scroll, total, viewport int) int {
+	maxScroll := max(0, total-viewport)
+	if scroll > maxScroll {
+		scroll = maxScroll
 	}
 	if scroll < 0 {
 		scroll = 0
-		if m.search.open {
-			m.search.scroll = 0
-		} else {
-			m.setCurrentScrollOffset(0)
-		}
 	}
+	return scroll
+}
 
-	for i := 0; i < contentH; i++ {
-		viewRow := i + 2
+// blitScrollableRows renders a scrollable slice of rows into lines[startRow : startRow+viewH],
+// optionally displaying a subtle bottom-right scroll indicator when content overflows.
+func (m *Model) blitScrollableRows(
+	lines []string,
+	startRow, viewH, width, innerW int,
+	rows []hudRenderedRow,
+	scroll int,
+	showScrollCue bool,
+) {
+	for i := 0; i < viewH; i++ {
+		viewRow := startRow + i
+		if viewRow >= len(lines) {
+			break
+		}
 		srcIdx := scroll + i
-		if srcIdx < len(contentRows) {
-			lines[viewRow] = fitStyledLine(" "+contentRows[srcIdx].text, width)
-			m.hudHits[viewRow] = contentRows[srcIdx].hit
+		if srcIdx < len(rows) {
+			lines[viewRow] = fitStyledLine(" "+rows[srcIdx].text, width)
+			m.hudHits[viewRow] = rows[srcIdx].hit
 		} else {
 			lines[viewRow] = strings.Repeat(" ", width)
 		}
 	}
 
-	return lines
+	// Subtle scroll range indicator on the last row when content overflows vertically.
+	if showScrollCue && len(rows) > viewH && viewH >= 4 {
+		lastRow := startRow + viewH - 1
+		if lastRow < len(lines) {
+			upArrow := " "
+			if scroll > 0 {
+				upArrow = "▲"
+			}
+			downArrow := " "
+			if scroll+viewH < len(rows) {
+				downArrow = "▼"
+			}
+			cue := fmt.Sprintf("%s %d-%d/%d %s", upArrow, scroll+1, min(len(rows), scroll+viewH), len(rows), downArrow)
+			// Only overlay when the last row isn't an interactive click target, OR render cleanly at right edge.
+			if m.hudHits[lastRow].kind == hudHitNone {
+				right := m.styles.muted.Render(cue)
+				pad := max(1, width-lipgloss.Width(right)-1)
+				lines[lastRow] = fitStyledLine(strings.Repeat(" ", pad)+right, width)
+			}
+		}
+	}
 }
 
 func (m *Model) renderHUDHeader(width int) string {
 	ctxLabel := " 1:Context "
+	hintCount := 0
+	showHintBadge := m.activeTab == HUDTabXRay && m.resolved.ViewKind != HUDViewOverview
+	if showHintBadge {
+		hintCount = m.activeAssistHintCount()
+		if hintCount > 0 {
+			ctxLabel = fmt.Sprintf(" 1:Context •%d ", hintCount)
+		} else {
+			ctxLabel = " 1:Context • "
+		}
+	}
 	xrayLabel := " 2:X-Ray "
+
 	var tab1, tab2 string
-	if m.activeTab == HUDTabContext {
+	if m.activeTab == HUDTabContext && !m.helpOpen {
 		tab1 = m.styles.tabActive.Render(ctxLabel)
 		tab2 = m.styles.tabInactive.Render(xrayLabel)
+	} else if m.activeTab == HUDTabXRay && !m.helpOpen {
+		if showHintBadge {
+			tab1 = m.styles.tabHintBadge.Render(ctxLabel)
+		} else {
+			tab1 = m.styles.tabInactive.Render(ctxLabel)
+		}
+		tab2 = m.styles.tabActive.Render(xrayLabel)
 	} else {
 		tab1 = m.styles.tabInactive.Render(ctxLabel)
-		tab2 = m.styles.tabActive.Render(xrayLabel)
+		tab2 = m.styles.tabInactive.Render(xrayLabel)
 	}
-
-	focusTag := ""
-	if m.focus == FocusHUD {
-		focusTag = m.styles.badgeConfig.Render("HUD") + " "
-	}
-	closeTag := m.styles.muted.Render("[×]")
 
 	left := tab1 + tab2
-	right := focusTag + closeTag
+	tab1W := lipgloss.Width(tab1)
+	tab2W := lipgloss.Width(tab2)
+	m.hudTab1EndX = tab1W
+	m.hudTab2EndX = tab1W + tab2W
+
+	// Right-aligned controls: [PINNED]/[Pin] [?] [×] (adaptively omit Pin on very narrow panes).
+	closeTag := m.styles.muted.Render("[×]")
+	helpTag := m.styles.muted.Render("[?]")
+	if m.helpOpen {
+		helpTag = m.styles.backBadge.Render("[?]")
+	}
+	pinTag := ""
+	if m.hudPinned {
+		pinTag = m.styles.pinBadgeActive.Render("[PINNED]")
+	} else if width >= tab1W+tab2W+15 {
+		pinTag = m.styles.muted.Render("[Pin]")
+	}
+
+	var rightParts []string
+	if pinTag != "" {
+		rightParts = append(rightParts, pinTag)
+	}
+	if width >= tab1W+tab2W+8 {
+		rightParts = append(rightParts, helpTag)
+	}
+	rightParts = append(rightParts, closeTag)
+	right := strings.Join(rightParts, " ")
+
 	leftW := lipgloss.Width(left)
 	rightW := lipgloss.Width(right)
-
 	gap := width - leftW - rightW
+
+	// Reset dynamic header click boundaries and compute exact column spans.
+	m.hudPinStartX, m.hudPinEndX = 0, 0
+	m.hudHelpStartX, m.hudHelpEndX = 0, 0
+	m.hudCloseStartX = max(0, width-lipgloss.Width(closeTag))
+
 	if gap < 1 {
+		m.hudCloseStartX = max(0, width-4)
 		return fitStyledLine(left+" "+closeTag, width)
 	}
+
+	curX := leftW + gap
+	if pinTag != "" {
+		pw := lipgloss.Width(pinTag)
+		m.hudPinStartX = curX
+		m.hudPinEndX = curX + pw
+		curX += pw + 1
+	}
+	if width >= tab1W+tab2W+8 {
+		hw := lipgloss.Width(helpTag)
+		m.hudHelpStartX = curX
+		m.hudHelpEndX = curX + hw
+		curX += hw + 1
+	}
+	m.hudCloseStartX = curX
+
 	fill := m.styles.hudHeader.Render(strings.Repeat(" ", gap))
 	return fitStyledLine(left+fill+right, width)
+}
+
+// buildContextTopZoneRows renders the fixed Top Zone spatial anchor for 1:Context:
+//   - Anchored path (committed prompt path during assist, or active path when idle)
+//   - Datastore mode badge + compact node badges
+//   - Persistent realtime Live Telemetry Card (never vanishes while typing a sub-command!)
+//   - Compact 2-line YANG description when no live card is active and idle at prompt
+func (m *Model) buildContextTopZoneRows(w int) []hudRenderedRow {
+	var rows []hudRenderedRow
+	add := func(text string, hit hudHit) {
+		rows = append(rows, hudRenderedRow{text: text, hit: hit})
+	}
+
+	// Anchor path: keep showing where you ARE (committed prompt) when typing an argument,
+	// or the active schema/gNMI path when navigating.
+	anchorPath := m.resolved.GNMIPath
+	if m.resolved.ViewKind != HUDViewOverview && m.resolved.PromptGNMIPath != "" && m.resolved.PromptGNMIPath != "/" {
+		anchorPath = m.resolved.PromptGNMIPath
+	}
+	if anchorPath == "" || anchorPath == "/" {
+		anchorPath = m.resolved.SchemaPath
+	}
+	if anchorPath == "" {
+		anchorPath = "/"
+	}
+	wrappedPath := wrapText(anchorPath, w)
+	if len(wrappedPath) > 2 {
+		wrappedPath = wrappedPath[:2]
+		wrappedPath[1] = truncatePlain(wrappedPath[1], max(4, w-1)) + "…"
+	}
+	for _, wl := range wrappedPath {
+		add(m.styles.pathText.Render(wl), hudHit{})
+	}
+
+	// Compact mode badge (+ pinned notice if frozen).
+	modeLine := m.formatDatastoreModeBanner(w)
+	if m.hudPinned {
+		pinNote := formatBadge(m.styles.badgeWarn, "PINNED") + " " + m.styles.muted.Render("F7/p to unpin")
+		if modeLine == "" {
+			modeLine = pinNote
+		} else {
+			modeLine = formatBadge(m.styles.badgeWarn, "PINNED") + " " + modeLine
+		}
+	}
+	if modeLine != "" {
+		add(modeLine, hudHit{})
+	}
+
+	// Persistent realtime Live Telemetry Card (Interface, BGP, OSPF, IS-IS, VXLAN, or VRF).
+	if m.hasLiveCard() {
+		add(m.styles.subtleRule.Render(strings.Repeat("─", w)), hudHit{})
+		rows = append(rows, m.buildActiveLiveCardRows(w)...)
+		return rows
+	}
+
+	// When no live card is active and we are idle at the prompt, show compact node badges + 2-line description.
+	if m.resolved.ViewKind == HUDViewOverview {
+		if m.resolved.Node != nil {
+			if badges := m.formatNodeBadges(m.resolved.Node); badges != "" {
+				add(badges, hudHit{})
+			}
+			if desc := strings.TrimSpace(m.resolved.Node.Description); desc != "" {
+				descLines := wrapText(desc, w)
+				if len(descLines) > 2 {
+					descLines = descLines[:2]
+					descLines[1] = truncatePlain(descLines[1], max(4, w-1)) + "…"
+				}
+				for _, wl := range descLines {
+					add(m.styles.body.Render(wl), hudHit{})
+				}
+			}
+		} else {
+			add(m.styles.muted.Render(truncatePlain("Navigate CLI or click any output line to X-Ray.", w)), hudHit{})
+		}
+	}
+
+	return rows
+}
+
+// buildContextBottomZoneRows renders the adaptive Bottom Zone drawer for 1:Context:
+//   - CHILDREN list when idle at prompt
+//   - Unified INPUT ASSIST (Interfaces, Policies, Existing Instances/LeafRef, or Enums/Constraints)
+//     when actively completing a command argument.
+func (m *Model) buildContextBottomZoneRows(w int) []hudRenderedRow {
+	switch m.resolved.ViewKind {
+	case HUDViewInterfaceLeafRef:
+		return m.buildInterfaceLeafRefRows(w)
+	case HUDViewPolicyLeafRef:
+		return m.buildPolicyLeafRefRows(w)
+	case HUDViewGenericLeafRef:
+		return m.buildGenericLeafRefRows(w)
+	case HUDViewEnumOrConstraint:
+		return m.buildEnumConstraintRows(w)
+	default:
+		return m.buildOverviewRows(w)
+	}
 }
 
 // buildInterfaceLeafRefRows renders the contextual subinterface table with
@@ -179,21 +419,11 @@ func (m *Model) buildInterfaceLeafRefRows(w int) []hudRenderedRow {
 		rows = append(rows, hudRenderedRow{text: text, hit: hit})
 	}
 
-	add(m.styles.sectionTitle.Render("INTERFACE BINDING (leafref)"), hudHit{})
-	targetHint := m.resolved.LeafRefTarget
-	if targetHint == "" {
-		targetHint = "/interface/subinterface/name"
-	}
-	add(m.styles.muted.Render(truncatePlain("Target: "+targetHint, w)), hudHit{})
-
-	if m.resolved.FilterToken != "" {
-		add(m.styles.keyLabel.Render("Filter: ")+m.styles.valueText.Render(truncatePlain(m.resolved.FilterToken, max(4, w-8))), hudHit{})
-	}
-	add(m.styles.subtleRule.Render(strings.Repeat("─", w)), hudHit{})
+	add(m.formatAssistHeader("INTERFACE BINDING", m.resolved.FilterToken, w), hudHit{})
 
 	if !m.dataConnected() {
 		add(m.styles.badgeWarn.Render("YANG-only mode (no live gNMI)"), hudHit{})
-		add(m.styles.muted.Render("Connect gNMI to list free/bound ports."), hudHit{})
+		add(m.styles.muted.Render("Connect gNMI (F4) to list free/bound ports."), hudHit{})
 		return rows
 	}
 	if m.ifacesLoading && len(m.interfaces) == 0 {
@@ -222,8 +452,7 @@ func (m *Model) buildInterfaceLeafRefRows(w int) []hudRenderedRow {
 
 	sel := clampIndex(m.selectedIdx, len(subs))
 	for i, sub := range subs {
-		isSel := i == sel && m.focus == FocusHUD
-		rows = append(rows, m.formatSubinterfaceRow(i, sub, w, isSel))
+		rows = append(rows, m.formatSubinterfaceRow(i, sub, w, i == sel, i == sel && m.focus == FocusHUD))
 	}
 
 	// Selected interface detail card at bottom.
@@ -253,14 +482,30 @@ func (m *Model) buildInterfaceLeafRefRows(w int) []hudRenderedRow {
 	return rows
 }
 
-func (m *Model) formatSubinterfaceRow(idx int, sub model.SubinterfaceInfo, w int, selected bool) hudRenderedRow {
+func (m *Model) formatAssistHeader(title, filter string, w int) string {
+	if strings.TrimSpace(filter) == "" {
+		return m.styles.sectionTitle.Render(truncatePlain(title, w))
+	}
+	filterPlain := "Filter:" + filter
+	leftAvail := max(8, w-len(filterPlain)-2)
+	left := m.styles.sectionTitle.Render(truncatePlain(title, leftAvail))
+	right := m.styles.keyLabel.Render("Filter:") + m.styles.valueText.Render(truncatePlain(filter, max(4, w-lipgloss.Width(left)-8)))
+	gap := max(1, w-lipgloss.Width(left)-lipgloss.Width(right))
+	return left + strings.Repeat(" ", gap) + right
+}
+
+func (m *Model) formatSubinterfaceRow(idx int, sub model.SubinterfaceInfo, w int, isPreviewed, isFocusedSel bool) hudRenderedRow {
 	hit := hudHit{
 		kind:  hudHitInsertValue,
 		value: sub.Name,
 		index: idx,
 	}
 
-	// Quick-key prefix: "[1] " .. "[9] " or "    "
+	// Caret + quick-key prefix: "▸[1] " or " [1] " or "     "
+	caret := " "
+	if isPreviewed {
+		caret = "▸"
+	}
 	keyPrefix := "    "
 	if idx < 9 {
 		keyPrefix = fmt.Sprintf("[%d] ", idx+1)
@@ -285,7 +530,7 @@ func (m *Model) formatSubinterfaceRow(idx int, sub model.SubinterfaceInfo, w int
 
 	// Compute dynamic column widths safely (pad plain strings BEFORE styling!).
 	badgeW := len(badgeText)
-	prefixW := 4 + 2 // keyPrefix(4) + dot + space(2)
+	prefixW := 1 + 4 + 2 // caret(1) + keyPrefix(4) + dot + space(2)
 	remain := w - prefixW - badgeW - 1
 	if remain < 8 {
 		remain = 8
@@ -302,8 +547,9 @@ func (m *Model) formatSubinterfaceRow(idx int, sub model.SubinterfaceInfo, w int
 	}
 
 	extraW := remain - nameW - 1
-	if selected {
+	if isFocusedSel {
 		var plain strings.Builder
+		plain.WriteString(caret)
 		plain.WriteString(keyPrefix)
 		plain.WriteString(dot)
 		plain.WriteByte(' ')
@@ -320,11 +566,20 @@ func (m *Model) formatSubinterfaceRow(idx int, sub model.SubinterfaceInfo, w int
 		}
 	}
 
+	nameStyle := m.styles.valueText
+	if isPreviewed {
+		nameStyle = m.styles.pathText
+	}
 	var sb strings.Builder
+	if isPreviewed {
+		sb.WriteString(m.styles.quickKeyBadge.Render(caret))
+	} else {
+		sb.WriteString(" ")
+	}
 	sb.WriteString(m.styles.quickKeyBadge.Render(keyPrefix))
 	sb.WriteString(dotStyle.Render(dot))
 	sb.WriteByte(' ')
-	sb.WriteString(m.styles.valueText.Render(padPlainRight(sub.Name, nameW)))
+	sb.WriteString(nameStyle.Render(padPlainRight(sub.Name, nameW)))
 	if extraW >= 6 {
 		sb.WriteByte(' ')
 		sb.WriteString(m.styles.muted.Render(padPlainRight(ipOrDesc, extraW)))
@@ -343,15 +598,11 @@ func (m *Model) buildPolicyLeafRefRows(w int) []hudRenderedRow {
 		rows = append(rows, hudRenderedRow{text: text, hit: hit})
 	}
 
-	add(m.styles.sectionTitle.Render("ROUTING POLICIES (leafref)"), hudHit{})
-	if m.resolved.FilterToken != "" {
-		add(m.styles.keyLabel.Render("Filter: ")+m.styles.valueText.Render(truncatePlain(m.resolved.FilterToken, max(4, w-8))), hudHit{})
-	}
-	add(m.styles.subtleRule.Render(strings.Repeat("─", w)), hudHit{})
+	add(m.formatAssistHeader("ROUTING POLICIES", m.resolved.FilterToken, w), hudHit{})
 
 	if !m.dataConnected() {
 		add(m.styles.badgeWarn.Render("YANG-only mode (no live gNMI)"), hudHit{})
-		add(m.styles.muted.Render("Connect gNMI to inspect live policies."), hudHit{})
+		add(m.styles.muted.Render("Connect gNMI (F4) to inspect live policies."), hudHit{})
 		return rows
 	}
 	if m.policiesLoading && len(m.policies) == 0 {
@@ -374,27 +625,31 @@ func (m *Model) buildPolicyLeafRefRows(w int) []hudRenderedRow {
 	sel := clampIndex(m.selectedIdx, len(pols))
 	for i, p := range pols {
 		isSel := i == sel
+		caret := " "
+		if isSel {
+			caret = "▸"
+		}
 		keyPrefix := "    "
 		if i < 9 {
 			keyPrefix = fmt.Sprintf("[%d] ", i+1)
 		}
 		meta := fmt.Sprintf("(%d stmts)", len(p.Statements))
-		nameW := max(8, w-4-len(meta)-1)
+		nameW := max(8, w-1-4-len(meta)-1)
 		hit := hudHit{
 			kind:  hudHitInsertPolicy,
 			value: p.Name,
 			index: i,
 		}
 		if isSel && m.focus == FocusHUD {
-			plain := keyPrefix + padPlainRight(p.Name, nameW) + " " + meta
+			plain := caret + keyPrefix + padPlainRight(p.Name, nameW) + " " + meta
 			add(m.styles.rowSelected.Render(padPlainRight(plain, w)), hit)
 		} else if isSel {
-			line := m.styles.quickKeyBadge.Render(keyPrefix) +
+			line := m.styles.quickKeyBadge.Render(caret+keyPrefix) +
 				m.styles.pathText.Render(padPlainRight(p.Name, nameW)) + " " +
 				m.styles.muted.Render(meta)
 			add(line, hit)
 		} else {
-			line := m.styles.quickKeyBadge.Render(keyPrefix) +
+			line := " " + m.styles.quickKeyBadge.Render(keyPrefix) +
 				m.styles.valueText.Render(padPlainRight(p.Name, nameW)) + " " +
 				m.styles.muted.Render(meta)
 			add(line, hit)
@@ -547,15 +802,10 @@ func (m *Model) buildGenericLeafRefRows(w int) []hudRenderedRow {
 	if m.resolved.IsListKeyLookup {
 		headerTitle = "EXISTING INSTANCES (list key)"
 	}
-	add(m.styles.sectionTitle.Render(headerTitle), hudHit{})
-	add(m.styles.muted.Render(truncatePlain("Target: "+m.resolved.LeafRefTarget, w)), hudHit{})
+	add(m.formatAssistHeader(headerTitle, m.resolved.FilterToken, w), hudHit{})
 	if scopeSummary := formatScopeKey(m.resolved.ScopeKeys); scopeSummary != "" {
 		add(m.styles.keyLabel.Render("Scope: ")+m.styles.badgeBound.Render(truncatePlain(scopeSummary, max(6, w-7))), hudHit{})
 	}
-	if m.resolved.FilterToken != "" {
-		add(m.styles.keyLabel.Render("Filter: ")+m.styles.valueText.Render(truncatePlain(m.resolved.FilterToken, max(4, w-8))), hudHit{})
-	}
-	add(m.styles.subtleRule.Render(strings.Repeat("─", w)), hudHit{})
 
 	if !m.dataConnected() {
 		add(m.styles.badgeWarn.Render("YANG-only mode (no live gNMI)"), hudHit{})
@@ -590,6 +840,10 @@ func (m *Model) buildGenericLeafRefRows(w int) []hudRenderedRow {
 	sel := clampIndex(m.selectedIdx, len(items))
 	for i, c := range items {
 		isSel := i == sel
+		caret := " "
+		if isSel {
+			caret = "▸"
+		}
 		keyPrefix := "    "
 		if i < 9 {
 			keyPrefix = fmt.Sprintf("[%d] ", i+1)
@@ -598,24 +852,26 @@ func (m *Model) buildGenericLeafRefRows(w int) []hudRenderedRow {
 		if c.Tag != "" {
 			tagStr = "[" + truncatePlain(c.Tag, 14) + "]"
 		}
-		valW := max(8, w-4-len(tagStr)-1)
+		valW := max(8, w-1-4-len(tagStr)-1)
 		hit := hudHit{
 			kind:  hudHitInsertValue,
 			value: c.Value,
 			index: i,
 		}
 		if isSel && m.focus == FocusHUD {
-			plain := keyPrefix + padPlainRight(c.Value, valW)
+			plain := caret + keyPrefix + padPlainRight(c.Value, valW)
 			if tagStr != "" {
 				plain += " " + tagStr
 			}
 			add(m.styles.rowSelected.Render(padPlainRight(plain, w)), hit)
 		} else {
 			valStyle := m.styles.valueText
+			caretStyled := " "
 			if isSel {
 				valStyle = m.styles.pathText
+				caretStyled = m.styles.quickKeyBadge.Render(caret)
 			}
-			line := m.styles.quickKeyBadge.Render(keyPrefix) + valStyle.Render(padPlainRight(c.Value, valW))
+			line := caretStyled + m.styles.quickKeyBadge.Render(keyPrefix) + valStyle.Render(padPlainRight(c.Value, valW))
 			if tagStr != "" {
 				ts := m.styles.badgeNeutral
 				lowTag := strings.ToLower(c.Tag)
@@ -631,7 +887,7 @@ func (m *Model) buildGenericLeafRefRows(w int) []hudRenderedRow {
 			add(line, hit)
 		}
 		if c.Summary != "" {
-			add("    "+m.styles.muted.Render(truncatePlain(c.Summary, max(6, w-4))), hit)
+			add("     "+m.styles.muted.Render(truncatePlain(c.Summary, max(6, w-5))), hit)
 		}
 	}
 
@@ -714,68 +970,12 @@ func (m *Model) formatObjectPreviewLine(line string, w int) string {
 	return indent + m.styles.codeText.Render(key) + " " + valStyle.Render(valText)
 }
 
-// buildOverviewRows renders the Context Overview fallback: current YANG container description,
-// clickable child containers/lists/leaves, and a compact status card.
+// buildOverviewRows renders the calm Bottom Zone CHILDREN drawer for Context Overview.
+// (Path, mode badge, live telemetry card, and compact description live in the anchored Top Zone.)
 func (m *Model) buildOverviewRows(w int) []hudRenderedRow {
 	var rows []hudRenderedRow
 	add := func(text string, hit hudHit) {
 		rows = append(rows, hudRenderedRow{text: text, hit: hit})
-	}
-
-	add(m.styles.sectionTitle.Render("CONTEXT OVERVIEW"), hudHit{})
-
-	pathLabel := m.resolved.SchemaPath
-	if pathLabel == "" {
-		pathLabel = "/"
-	}
-	for _, wl := range wrapText(pathLabel, w) {
-		add(m.styles.pathText.Render(wl), hudHit{})
-	}
-	if modeLine := m.formatDatastoreModeBanner(w); modeLine != "" {
-		add(modeLine, hudHit{})
-	}
-
-	// Realtime gNMI Subscribe Live State Card (Interface, BGP, OSPF, IS-IS, VXLAN, or VRF) pinned at top above CHILDREN.
-	if m.liveInterface != nil {
-		add(m.styles.subtleRule.Render(strings.Repeat("─", w)), hudHit{})
-		rows = append(rows, m.buildLiveInterfaceCardRows(w)...)
-		add(m.styles.subtleRule.Render(strings.Repeat("─", w)), hudHit{})
-	} else if m.liveBGP != nil {
-		add(m.styles.subtleRule.Render(strings.Repeat("─", w)), hudHit{})
-		rows = append(rows, m.buildLiveBGPCardRows(w)...)
-		add(m.styles.subtleRule.Render(strings.Repeat("─", w)), hudHit{})
-	} else if m.liveOSPF != nil {
-		add(m.styles.subtleRule.Render(strings.Repeat("─", w)), hudHit{})
-		rows = append(rows, m.buildLiveOSPFCardRows(w)...)
-		add(m.styles.subtleRule.Render(strings.Repeat("─", w)), hudHit{})
-	} else if m.liveISIS != nil {
-		add(m.styles.subtleRule.Render(strings.Repeat("─", w)), hudHit{})
-		rows = append(rows, m.buildLiveISISCardRows(w)...)
-		add(m.styles.subtleRule.Render(strings.Repeat("─", w)), hudHit{})
-	} else if m.liveVXLAN != nil {
-		add(m.styles.subtleRule.Render(strings.Repeat("─", w)), hudHit{})
-		rows = append(rows, m.buildLiveVXLANCardRows(w)...)
-		add(m.styles.subtleRule.Render(strings.Repeat("─", w)), hudHit{})
-	} else if m.liveNI != nil {
-		add(m.styles.subtleRule.Render(strings.Repeat("─", w)), hudHit{})
-		rows = append(rows, m.buildLiveNetworkInstanceCardRows(w)...)
-		add(m.styles.subtleRule.Render(strings.Repeat("─", w)), hudHit{})
-	}
-
-	if m.resolved.Node != nil {
-		node := m.resolved.Node
-		badges := m.formatNodeBadges(node)
-		if badges != "" {
-			add(badges, hudHit{})
-		}
-		if node.Description != "" {
-			add("", hudHit{})
-			for _, wl := range wrapText(node.Description, w) {
-				add(m.styles.body.Render(wl), hudHit{})
-			}
-		}
-	} else {
-		add(m.styles.muted.Render("Navigate SR Linux CLI or click any line to X-Ray."), hudHit{})
 	}
 
 	// Child YANG nodes (hides RO state-only nodes by default in running/candidate modes with clickable toggle).
@@ -788,126 +988,74 @@ func (m *Model) buildOverviewRows(w int) []hudRenderedRow {
 			}
 		}
 	}
-	if len(children) > 0 || hiddenRO > 0 {
-		add("", hudHit{})
-		add(m.styles.subtleRule.Render(strings.Repeat("─", w)), hudHit{})
+	if len(children) == 0 && hiddenRO == 0 {
+		if m.resolved.Node != nil && m.resolved.Node.IsLeaf() {
+			add(m.styles.muted.Render("Leaf node • press F6 to search or click CLI to X-Ray."), hudHit{})
+		}
+		return rows
+	}
 
-		isConfigMode := m.cliCtx.Datastore == model.DatastoreRunning || m.cliCtx.Datastore == model.DatastoreCandidate
-		if isConfigMode && totalROInNode > 0 {
-			var togglePlain string
-			var leftTitle string
-			if m.showAllSchemaNodes {
-				leftTitle = fmt.Sprintf("CHILDREN (%d • All)", len(children))
-				togglePlain = "[Hide RO · a]"
-			} else {
-				leftTitle = fmt.Sprintf("CHILDREN (%d)", len(children))
-				togglePlain = fmt.Sprintf("[+%d RO · a]", hiddenRO)
-			}
-			left := m.styles.sectionTitle.Render(truncatePlain(leftTitle, max(8, w-len(togglePlain)-1)))
-			right := m.styles.backBadge.Render(togglePlain)
-			gap := max(1, w-lipgloss.Width(left)-lipgloss.Width(right))
-			add(left+strings.Repeat(" ", gap)+right, hudHit{kind: hudHitToggleShowAll})
+	isConfigMode := m.cliCtx.Datastore == model.DatastoreRunning || m.cliCtx.Datastore == model.DatastoreCandidate
+	if isConfigMode && totalROInNode > 0 {
+		var togglePlain string
+		var leftTitle string
+		if m.showAllSchemaNodes {
+			leftTitle = fmt.Sprintf("CHILDREN (%d • All)", len(children))
+			togglePlain = "[Hide RO · a]"
 		} else {
-			childHdr := fmt.Sprintf("CHILDREN (%d) • Click/Enter X-Ray", len(children))
-			if m.cliCtx.Datastore == model.DatastoreState {
-				childHdr = fmt.Sprintf("CHILDREN (%d • RO first) • Click/Enter X-Ray", len(children))
-			}
-			add(m.styles.sectionTitle.Render(truncatePlain(childHdr, w)), hudHit{})
+			leftTitle = fmt.Sprintf("CHILDREN (%d)", len(children))
+			togglePlain = fmt.Sprintf("[+%d RO · a]", hiddenRO)
 		}
-
-		if len(children) == 0 && hiddenRO > 0 {
-			add(m.styles.muted.Render(truncatePlain(fmt.Sprintf("%d RO state items hidden — click header or press 'a'", hiddenRO), w)), hudHit{kind: hudHitToggleShowAll})
-		}
-
-		sel := clampIndex(m.selectedIdx, len(children))
-		for i, ch := range children {
-			icon := kindIcon(ch.Kind)
-			badge := "RW"
-			badgeStyle := m.styles.badgeConfig
-			if !ch.Config {
-				badge = "RO"
-				badgeStyle = m.styles.badgeState
-			}
-			nameW := min(20, max(8, w-6))
-			descW := w - 2 - nameW - 4
-			hit := hudHit{
-				kind:       hudHitInspectSchema,
-				schemaPath: ch.Path,
-				index:      i,
-			}
-			if i == sel && m.focus == FocusHUD {
-				plain := icon + " " + padPlainRight(ch.Name, nameW) + " " + badge
-				if descW >= 6 && ch.Description != "" {
-					plain += " " + truncatePlain(firstSentence(ch.Description), descW)
-				}
-				add(m.styles.rowSelected.Render(padPlainRight(plain, w)), hit)
-			} else {
-				line := m.styles.accentLink.Render(icon) + " " +
-					m.styles.valueText.Render(padPlainRight(ch.Name, nameW)) + " " +
-					badgeStyle.Render(badge)
-				if descW >= 6 && ch.Description != "" {
-					line += " " + m.styles.muted.Render(truncatePlain(firstSentence(ch.Description), descW))
-				}
-				add(line, hit)
-			}
-		}
-	}
-
-	// Quick status card.
-	add("", hudHit{})
-	add(m.styles.subtleRule.Render(strings.Repeat("─", w)), hudHit{})
-	add(m.styles.sectionTitle.Render("SESSION STATUS"), hudHit{})
-
-	ds := emptyFallback(m.cliCtx.Datastore, "detecting")
-	dsValStyle := m.styles.valueText
-	switch m.cliCtx.Datastore {
-	case model.DatastoreState:
-		ds = "state (RO operational)"
-		dsValStyle = m.styles.badgeState
-	case model.DatastoreRunning:
-		ds = "running (RO config)"
-		dsValStyle = m.styles.badgeConfig
-	case model.DatastoreCandidate:
-		if m.cliCtx.CandidateMode != "" {
-			ds += " (" + m.cliCtx.CandidateMode + ")"
-		}
-		if m.cliCtx.Dirty {
-			ds = "* " + ds + " [uncommitted]"
-			dsValStyle = m.styles.badgeWarn
-		} else {
-			dsValStyle = m.styles.badgeState
-		}
-	}
-	add(m.styles.keyLabel.Render("Datastore: ")+dsValStyle.Render(truncatePlain(ds, max(6, w-11))), hudHit{})
-
-	if m.cliCtx.Hostname != "" {
-		add(m.styles.keyLabel.Render("Node:      ")+m.styles.valueText.Render(truncatePlain(m.cliCtx.Hostname, max(6, w-11))), hudHit{})
-	}
-
-	backendStr := "YANG-only (offline)"
-	backendStyle := m.styles.badgeWarn
-	if m.dataConnected() {
-		backendStr = m.cfg.Data.BackendName()
-		backendStyle = m.styles.badgeConfig
-	} else if m.cfg.Data != nil && m.cfg.Data.BackendName() != "" {
-		backendStr = m.cfg.Data.BackendName()
-	}
-	add(m.styles.keyLabel.Render("Backend:   ")+backendStyle.Render(truncatePlain(backendStr, max(6, w-11))), hudHit{})
-	if m.cfg.Version != "" {
-		add(m.styles.keyLabel.Render("Version:   ")+m.styles.muted.Render(truncatePlain(m.cfg.Version, max(6, w-11))), hudHit{})
-	}
-
-	if m.cfg.Schema != nil {
-		st := m.cfg.Schema.Stats()
-		add(m.styles.keyLabel.Render("YANG:      ")+m.styles.muted.Render(
-			truncatePlain(fmt.Sprintf("%d nodes (%d leafrefs)", st.TotalNodes, st.LeafRefs), max(6, w-11)),
-		), hudHit{})
+		left := m.styles.sectionTitle.Render(truncatePlain(leftTitle, max(8, w-len(togglePlain)-1)))
+		right := m.styles.backBadge.Render(togglePlain)
+		gap := max(1, w-lipgloss.Width(left)-lipgloss.Width(right))
+		add(left+strings.Repeat(" ", gap)+right, hudHit{kind: hudHitToggleShowAll})
 	} else {
-		add(m.styles.keyLabel.Render("YANG:      ")+m.styles.badgeWarn.Render("schema not loaded"), hudHit{})
+		childHdr := fmt.Sprintf("CHILDREN (%d) • Click to X-Ray", len(children))
+		if m.cliCtx.Datastore == model.DatastoreState {
+			childHdr = fmt.Sprintf("CHILDREN (%d • RO first) • Click X-Ray", len(children))
+		}
+		add(m.styles.sectionTitle.Render(truncatePlain(childHdr, w)), hudHit{})
 	}
 
-	add("", hudHit{})
-	add(m.styles.muted.Render(truncatePlain("Keys: F2 HUD • F4 Auth • F6 Search • Alt+-/= Width", w)), hudHit{})
+	if len(children) == 0 && hiddenRO > 0 {
+		add(m.styles.muted.Render(truncatePlain(fmt.Sprintf("%d RO state items hidden — click header or press 'a'", hiddenRO), w)), hudHit{kind: hudHitToggleShowAll})
+		return rows
+	}
+
+	sel := clampIndex(m.selectedIdx, len(children))
+	for i, ch := range children {
+		icon := kindIcon(ch.Kind)
+		badge := "RW"
+		badgeStyle := m.styles.badgeConfig
+		if !ch.Config {
+			badge = "RO"
+			badgeStyle = m.styles.badgeState
+		}
+		nameW := min(20, max(8, w-6))
+		descW := w - 2 - nameW - 4
+		hit := hudHit{
+			kind:       hudHitInspectSchema,
+			value:      ch.Name,
+			schemaPath: ch.Path,
+			index:      i,
+		}
+		if i == sel && m.focus == FocusHUD {
+			plain := icon + " " + padPlainRight(ch.Name, nameW) + " " + badge
+			if descW >= 6 && ch.Description != "" {
+				plain += " " + truncatePlain(firstSentence(ch.Description), descW)
+			}
+			add(m.styles.rowSelected.Render(padPlainRight(plain, w)), hit)
+		} else {
+			line := m.styles.accentLink.Render(icon) + " " +
+				m.styles.valueText.Render(padPlainRight(ch.Name, nameW)) + " " +
+				badgeStyle.Render(badge)
+			if descW >= 6 && ch.Description != "" {
+				line += " " + m.styles.muted.Render(truncatePlain(firstSentence(ch.Description), descW))
+			}
+			add(line, hit)
+		}
+	}
 
 	return rows
 }
@@ -939,17 +1087,14 @@ func (m *Model) buildEnumConstraintRows(w int) []hudRenderedRow {
 			title = "VALID VALUES (enum)"
 		}
 	}
-	add(m.styles.sectionTitle.Render(title), hudHit{})
-	for _, wl := range wrapText(node.Path, w) {
-		add(m.styles.pathText.Render(wl), hudHit{})
+	add(m.formatAssistHeader(title, m.resolved.FilterToken, w), hudHit{})
+	if node.Name != "" {
+		subLine := m.styles.pathText.Render(truncatePlain(node.Name, max(6, w-12)))
+		if badges := m.formatNodeBadges(node); badges != "" {
+			subLine += " " + badges
+		}
+		add(subLine, hudHit{})
 	}
-	if badges := m.formatNodeBadges(node); badges != "" {
-		add(badges, hudHit{})
-	}
-	if m.resolved.FilterToken != "" {
-		add(m.styles.keyLabel.Render("Filter: ")+m.styles.valueText.Render(truncatePlain(m.resolved.FilterToken, max(6, w-8))), hudHit{})
-	}
-	add(m.styles.subtleRule.Render(strings.Repeat("─", w)), hudHit{})
 
 	opts := m.visibleEnumOptions()
 	if len(node.Enums) > 0 {
@@ -959,6 +1104,11 @@ func (m *Model) buildEnumConstraintRows(w int) []hudRenderedRow {
 		} else {
 			sel := clampIndex(m.selectedIdx, len(opts))
 			for i, val := range opts {
+				isSel := i == sel
+				caret := " "
+				if isSel {
+					caret = "▸"
+				}
 				keyPrefix := "    "
 				if i < 9 {
 					keyPrefix = fmt.Sprintf("[%d] ", i+1)
@@ -969,10 +1119,16 @@ func (m *Model) buildEnumConstraintRows(w int) []hudRenderedRow {
 					defTag = " (default)"
 				}
 				hit := hudHit{kind: hudHitInsertValue, value: val, index: i}
-				if i == sel && m.focus == FocusHUD {
-					add(m.styles.rowSelected.Render(padPlainRight(keyPrefix+val+defTag, w)), hit)
+				if isSel && m.focus == FocusHUD {
+					add(m.styles.rowSelected.Render(padPlainRight(caret+keyPrefix+val+defTag, w)), hit)
 				} else {
-					line := m.styles.quickKeyBadge.Render(keyPrefix) + m.styles.valueText.Render(val)
+					valStyle := m.styles.valueText
+					caretStyled := " "
+					if isSel {
+						valStyle = m.styles.pathText
+						caretStyled = m.styles.quickKeyBadge.Render(caret)
+					}
+					line := caretStyled + m.styles.quickKeyBadge.Render(keyPrefix) + valStyle.Render(val)
 					if isDef {
 						line += " " + m.styles.badgeFree.Render("(default)")
 					}
@@ -983,7 +1139,7 @@ func (m *Model) buildEnumConstraintRows(w int) []hudRenderedRow {
 		add("", hudHit{})
 	} else if node.Default != "" {
 		hit := hudHit{kind: hudHitInsertValue, value: node.Default, index: 0}
-		add(m.styles.quickKeyBadge.Render("[1] ")+m.styles.valueText.Render(node.Default)+" "+m.styles.badgeFree.Render("(default • Click/Alt+1)"), hit)
+		add(m.styles.quickKeyBadge.Render("▸[1] ")+m.styles.pathText.Render(node.Default)+" "+m.styles.badgeFree.Render("(default • Click/Alt+1)"), hit)
 		add("", hudHit{})
 	}
 
@@ -1099,7 +1255,7 @@ func (m *Model) buildXRayRows(w int) []hudRenderedRow {
 		add(formatBadge(m.styles.badgeNeutral, string(m.xrayTarget.Source)), hudHit{})
 	}
 
-	// Copyable gNMI path action row.
+	// Copyable gNMI path + quick Type-into-CLI action rows.
 	gnmiPath := buildGNMIPathForTarget(m.xrayTarget, m.xrayNode, m.cfg.Schema)
 	add("", hudHit{})
 	copyLabel := "[c] Copy gNMI path"
@@ -1110,6 +1266,10 @@ func (m *Model) buildXRayRows(w int) []hudRenderedRow {
 	add(m.styles.accentLink.Render(copyLabel), copyHit)
 	for _, wl := range wrapText(gnmiPath, w) {
 		add(m.styles.codeText.Render(wl), copyHit)
+	}
+	if m.xrayNode != nil && m.xrayNode.Name != "" {
+		insertLabel := fmt.Sprintf("[i] Type '%s' into CLI", truncatePlain(m.xrayNode.Name, max(6, w-20)))
+		add(m.styles.accentLink.Render(insertLabel), hudHit{kind: hudHitInsertValue, value: m.xrayNode.Name})
 	}
 
 	// Clicked value & live operational/running state value (labeled per active datastore mode).
@@ -1272,6 +1432,87 @@ func (m *Model) buildXRayRows(w int) []hudRenderedRow {
 	return rows
 }
 
+// buildHelpRows renders the on-demand F1 Quick Help shortcut cheat sheet & session info.
+func (m *Model) buildHelpRows(w int) []hudRenderedRow {
+	var rows []hudRenderedRow
+	add := func(text string) {
+		rows = append(rows, hudRenderedRow{text: text})
+	}
+
+	left := m.styles.sectionTitle.Render("QUICK HELP")
+	right := m.styles.muted.Render("Esc/F1 close")
+	gap := max(1, w-lipgloss.Width(left)-lipgloss.Width(right))
+	add(left + strings.Repeat(" ", gap) + right)
+	add(m.styles.subtleRule.Render(strings.Repeat("─", w)))
+
+	addRow := func(key, desc string) {
+		keyW := min(13, max(8, w/3))
+		descW := max(6, w-keyW-1)
+		add(m.styles.quickKeyBadge.Render(padPlainRight(key, keyW)) + " " + m.styles.body.Render(truncatePlain(desc, descW)))
+	}
+
+	add(m.styles.sectionTitle.Render("GLOBAL SHORTCUTS"))
+	addRow("F1 / ?", "Toggle this help sheet")
+	addRow("F2 / Ctrl+\\", "Toggle right HUD panel")
+	addRow("Ctrl+]", "Switch focus CLI ↔ HUD")
+	addRow("F3", "Toggle mouse mode (for copy)")
+	addRow("F4", "gNMI live auth modal")
+	addRow("F5", "Force refresh live data")
+	addRow("F6", "Fuzzy YANG schema search")
+	addRow("F7", "Pin / unpin right HUD")
+	addRow("Alt+1..9", "Quick-insert assist choice")
+	addRow("Alt+- / =", "Narrow / widen HUD pane")
+	addRow("Alt+a", "Toggle RO state children")
+
+	add("")
+	add(m.styles.sectionTitle.Render("WHEN HUD IS FOCUSED"))
+	addRow("Esc", "Return keyboard focus to CLI")
+	addRow("1 / 2", "Switch Context / X-Ray tab")
+	addRow("↑/↓ or j/k", "Move selection / scroll")
+	addRow("Enter", "Insert choice or X-Ray child")
+	addRow("i", "Type X-Ray node into CLI")
+	addRow("c", "Copy gNMI path (OSC 52)")
+	addRow("p", "Pin / unpin right HUD")
+	addRow("a", "Show / hide RO children")
+	addRow("Backspace", "X-Ray back history")
+	addRow("/", "Open YANG schema search")
+
+	add("")
+	add(m.styles.sectionTitle.Render("MOUSE"))
+	addRow("Click CLI", "X-Ray any output/config line")
+	addRow("Drag ┃", "Resize HUD pane width")
+	addRow("Wheel", "Scroll active pane or HUD")
+
+	add("")
+	add(m.styles.subtleRule.Render(strings.Repeat("─", w)))
+	add(m.styles.sectionTitle.Render("SESSION INFO"))
+
+	ds := emptyFallback(m.cliCtx.Datastore, "detecting")
+	if m.cliCtx.Datastore == model.DatastoreCandidate && m.cliCtx.Dirty {
+		ds = "* candidate (uncommitted)"
+	}
+	addRow("Datastore", ds)
+	if m.cliCtx.Hostname != "" {
+		addRow("Node", m.cliCtx.Hostname)
+	}
+	backendStr := "YANG-only (offline)"
+	if m.dataConnected() {
+		backendStr = m.cfg.Data.BackendName()
+	} else if m.cfg.Data != nil && m.cfg.Data.BackendName() != "" {
+		backendStr = m.cfg.Data.BackendName()
+	}
+	addRow("Backend", backendStr)
+	if m.cfg.Version != "" {
+		addRow("Version", m.cfg.Version)
+	}
+	if m.cfg.Schema != nil {
+		st := m.cfg.Schema.Stats()
+		addRow("YANG", fmt.Sprintf("%d nodes (%d leafrefs)", st.TotalNodes, st.LeafRefs))
+	}
+
+	return rows
+}
+
 func (m *Model) formatNodeBadges(n *model.SchemaNode) string {
 	if n == nil {
 		return ""
@@ -1353,15 +1594,15 @@ func (m *Model) renderFooter(width int) string {
 	}
 
 	// Right-side hints (adaptively shortened for narrow terminals).
-	hintsPlain := " F2 HUD • F4 Auth • F6 Search • Alt+-/= Width "
-	if width < 118 {
-		hintsPlain = " F2 HUD • F4 Auth • F6 Search "
+	hintsPlain := " F1 Help • F2 HUD • F4 Auth • F6 Search • F7 Pin "
+	if width < 126 {
+		hintsPlain = " F1 Help • F2 HUD • F4 Auth • F6 Search "
 	}
-	if width < 88 {
-		hintsPlain = " F2 HUD • F4 Auth "
+	if width < 96 {
+		hintsPlain = " F1 Help • F2 HUD • F4 Auth "
 	}
-	if width < 68 {
-		hintsPlain = " F2 HUD "
+	if width < 72 {
+		hintsPlain = " F1 Help • F2 HUD "
 	}
 	hintsPart := m.styles.footerHints.Render(hintsPlain)
 

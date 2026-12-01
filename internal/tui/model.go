@@ -99,6 +99,7 @@ type Model struct {
 	liveVXLAN         *model.LiveVXLANState
 	liveWatchErr      error
 	liveWatchSynced   bool
+	liveWatchUpdating bool
 
 	// Interactive F4 gNMI authentication modal state.
 	authModal authModalState
@@ -110,11 +111,25 @@ type Model struct {
 	// in Context Overview while in running or candidate mode (default false = Config only).
 	showAllSchemaNodes bool
 
+	// hudPinned freezes the right HUD context/assist panel while the user navigates elsewhere.
+	hudPinned bool
+
+	// helpOpen toggles the in-HUD F1 quick-reference shortcut overlay.
+	helpOpen   bool
+	helpScroll int
+
 	// HUD navigation & scroll state.
 	selectedIdx       int
 	contextScroll     int
 	xrayScroll        int
 	hudHits           []hudHit
+	hudTab1EndX       int
+	hudTab2EndX       int
+	hudPinStartX      int
+	hudPinEndX        int
+	hudHelpStartX     int
+	hudHelpEndX       int
+	hudCloseStartX    int
 	footerAuthStartX  int
 	footerAuthEndX    int
 	footerHintsStartX int
@@ -284,7 +299,7 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case ptyOutputMsg:
 		m.debounceSeq++
-		return m, scheduleContextDebounceCmd(m.debounceSeq)
+		return m, scheduleContextDebounceCmdWithDelay(m.debounceSeq, m.chooseDebounceDelay())
 
 	case ptyExitMsg:
 		m.stopWatch()
@@ -438,6 +453,7 @@ func (m *Model) View() string {
 			divGlyph = "┃"
 		} else if m.focus == FocusHUD {
 			divStyle = m.styles.dividerFocused
+			divGlyph = "┃"
 		}
 		divChar := divStyle.Render(divGlyph)
 		gripChar := m.styles.dividerFocused.Render("┃")
@@ -447,7 +463,7 @@ func (m *Model) View() string {
 		bodyLines = make([]string, 0, lay.BodyH)
 		for y := 0; y < lay.BodyH; y++ {
 			sep := divChar
-			if !m.draggingDivider && lay.BodyH >= 8 && y >= gripStart && y <= gripEnd {
+			if !m.draggingDivider && m.focus != FocusHUD && lay.BodyH >= 8 && y >= gripStart && y <= gripEnd {
 				sep = gripChar
 			}
 			bodyLines = append(bodyLines, leftLines[y]+sep+rightLines[y])
@@ -483,9 +499,55 @@ func (m *Model) handleKeyMsg(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return m.handleSearchKeyMsg(msg)
 	}
 
+	// 0c. When the in-HUD F1 Quick Help overlay is open, Esc/F1/?/q dismisses cleanly.
+	if m.helpOpen {
+		switch msg.Type {
+		case tea.KeyEsc, tea.KeyF1:
+			m.helpOpen = false
+			return m, nil
+		case tea.KeyUp:
+			if m.helpScroll > 0 {
+				m.helpScroll--
+			}
+			return m, nil
+		case tea.KeyDown:
+			m.helpScroll++
+			return m, nil
+		case tea.KeyPgUp:
+			m.helpScroll = max(0, m.helpScroll-8)
+			return m, nil
+		case tea.KeyPgDown:
+			m.helpScroll += 8
+			return m, nil
+		case tea.KeyRunes:
+			if len(msg.Runes) == 1 {
+				switch msg.Runes[0] {
+				case '?', 'q', 'Q':
+					m.helpOpen = false
+					return m, nil
+				case 'k':
+					if m.helpScroll > 0 {
+						m.helpScroll--
+					}
+					return m, nil
+				case 'j':
+					m.helpScroll++
+					return m, nil
+				}
+			}
+		}
+		// Any other key closes help and continues normally.
+		m.helpOpen = false
+	}
+
 	// 1. Always-intercepted global hotkeys (non-conflicting with sr_cli).
 	switch msg.Type {
+	case tea.KeyF1:
+		m.toggleHelp()
+		return m, nil
+
 	case tea.KeyF2, tea.KeyCtrlBackslash:
+		m.helpOpen = false
 		m.toggleHUD()
 		return m, m.EvaluateContextNow()
 
@@ -511,6 +573,7 @@ func (m *Model) handleKeyMsg(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return m, tea.DisableMouse
 
 	case tea.KeyF4:
+		m.helpOpen = false
 		m.openAuthModal()
 		return m, nil
 
@@ -518,8 +581,12 @@ func (m *Model) handleKeyMsg(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return m, m.forceRefreshCmd()
 
 	case tea.KeyF6:
+		m.helpOpen = false
 		m.openSearch()
 		return m, nil
+
+	case tea.KeyF7:
+		return m, m.toggleHUDPin()
 	}
 
 	// Terminal-safe HUD width resize hotkeys:
@@ -621,6 +688,17 @@ func (m *Model) handleHUDKeyMsg(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 				m.showAllSchemaNodes = !m.showAllSchemaNodes
 				m.selectedIdx = 0
 				return m, nil
+			case 'p':
+				return m, m.toggleHUDPin()
+			case 'i':
+				if m.activeTab == HUDTabXRay && m.xrayNode != nil && m.xrayNode.Name != "" {
+					m.injectIntoPTY(m.xrayNode.Name + " ")
+					m.focus = FocusCLI
+					return m, nil
+				}
+			case '?':
+				m.toggleHelp()
+				return m, nil
 			case '/':
 				m.openSearch()
 				return m, nil
@@ -675,7 +753,7 @@ func (m *Model) activateSelectedHUDItem() (tea.Model, tea.Cmd) {
 		children := m.visibleOverviewChildren()
 		if len(children) > 0 {
 			idx := clampIndex(m.selectedIdx, len(children))
-			return m, m.inspectSchemaPath(children[idx].Path)
+			return m, m.inspectChildSchemaPath(children[idx])
 		}
 	}
 	return m, nil
@@ -768,18 +846,40 @@ func (m *Model) handleMouseMsg(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 	if lay.ShowHUD && msg.X > lay.LeftW && msg.Y >= 0 && msg.Y < lay.BodyH {
 		relX := msg.X - (lay.LeftW + lay.DividerW)
 		if msg.Y == 0 {
-			// Tab bar clicks: [1:Context] [2:X-Ray] ... [×]
-			if relX >= lay.RightW-4 {
+			// Ensure header hit zones are populated even if View() hasn't run yet.
+			if m.hudCloseStartX == 0 && lay.RightW > 0 {
+				_ = m.renderHUDHeader(lay.RightW)
+			}
+			// Tab bar clicks: [1:Context] [2:X-Ray] ... [Pin] [?] [×]
+			if m.hudCloseStartX > 0 && relX >= m.hudCloseStartX {
+				m.helpOpen = false
 				m.toggleHUD()
 				return m, nil
 			}
-			if relX < 11 {
+			if m.hudHelpEndX > m.hudHelpStartX && relX >= m.hudHelpStartX && relX < m.hudHelpEndX {
+				m.toggleHelp()
+				return m, nil
+			}
+			if m.hudPinEndX > m.hudPinStartX && relX >= m.hudPinStartX && relX < m.hudPinEndX {
+				return m, m.toggleHUDPin()
+			}
+			tab1End := m.hudTab1EndX
+			if tab1End <= 0 {
+				tab1End = 11
+			}
+			tab2End := m.hudTab2EndX
+			if tab2End <= tab1End {
+				tab2End = tab1End + 10
+			}
+			if relX < tab1End {
 				m.search.open = false
+				m.helpOpen = false
 				m.activeTab = HUDTabContext
 				return m, nil
 			}
-			if relX < 21 {
+			if relX < tab2End {
 				m.search.open = false
+				m.helpOpen = false
 				m.activeTab = HUDTabXRay
 				return m, nil
 			}
@@ -808,6 +908,12 @@ func (m *Model) handleMouseMsg(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 
 			case hudHitInspectSchema:
 				m.search.open = false
+				m.helpOpen = false
+				if m.activeTab == HUDTabContext && hit.value != "" {
+					if childNode := m.lookupSchemaWithFallback(hit.schemaPath); childNode != nil {
+						return m, m.inspectChildSchemaPath(childNode)
+					}
+				}
 				return m, m.inspectSchemaPath(hit.schemaPath)
 
 			case hudHitCopyGNMI:
@@ -1114,6 +1220,120 @@ func (m *Model) lookupSchemaWithFallback(schemaPath string) *model.SchemaNode {
 	return nil
 }
 
+// inspectChildSchemaPath opens YANG X-Ray for a child node clicked in 1:Context CHILDREN
+// and automatically fetches its live datastore value under the active concrete gNMI path.
+func (m *Model) inspectChildSchemaPath(child *model.SchemaNode) tea.Cmd {
+	if child == nil {
+		return nil
+	}
+	norm := model.NormalizePath(child.Path)
+	concretePath := norm
+
+	// Build concrete gNMI path if the child belongs to our current concrete context.
+	parentConcrete := strings.TrimSuffix(m.resolved.GNMIPath, "/")
+	parentSchema := model.NormalizePath(m.resolved.SchemaPath)
+	if parentConcrete != "" && parentConcrete != "/" && strings.HasPrefix(norm, parentSchema+"/") {
+		rel := strings.TrimPrefix(norm, parentSchema)
+		concretePath = parentConcrete + rel
+	} else if parentConcrete == "" || parentConcrete == "/" {
+		concretePath = norm
+	}
+
+	if !m.hudOpen {
+		m.hudOpen = true
+		m.applyLayoutResize()
+	}
+	m.pushXRayHistory(norm, concretePath, "")
+	m.activeTab = HUDTabXRay
+	m.xrayScroll = 0
+	m.xrayDatastore = m.cliCtx.Datastore
+	m.xrayTarget = &model.ClickedTarget{
+		SchemaPath:        norm,
+		ReconstructedPath: concretePath,
+		Source:            model.ClickSourceUnknown,
+	}
+	m.xrayNode = child
+	m.xrayStateValue = ""
+	m.xrayStateErr = nil
+	m.xrayStateLoading = false
+	m.xrayPolicy = nil
+	m.xrayPolicyLoading = false
+	m.xrayPrefixSet = nil
+	m.xrayObjectPath = ""
+	m.xrayObjectPreview = nil
+	m.xrayObjectLoading = false
+	m.xrayObjectErr = nil
+
+	if m.dataConnected() && concretePath != "" && concretePath != "/" {
+		m.xrayFetchSeq++
+		seq := m.xrayFetchSeq
+		m.xrayStateLoading = true
+		return fetchDatastoreValueCmd(m.cfg.Data, seq, concretePath, m.cliCtx.Datastore)
+	}
+	return nil
+}
+
+// toggleHelp opens or closes the in-HUD F1 Quick Help cheat sheet.
+func (m *Model) toggleHelp() {
+	if !m.helpOpen {
+		if !m.hudOpen {
+			m.hudOpen = true
+			m.applyLayoutResize()
+		}
+		m.search.open = false
+		m.helpOpen = true
+		m.helpScroll = 0
+	} else {
+		m.helpOpen = false
+	}
+}
+
+// toggleHUDPin freezes or unfreezes the right HUD context/assist pane.
+// Unpinning immediately syncs the HUD to the current CLI context.
+func (m *Model) toggleHUDPin() tea.Cmd {
+	if !m.hudOpen {
+		m.hudOpen = true
+		m.applyLayoutResize()
+	}
+	m.hudPinned = !m.hudPinned
+	if !m.hudPinned {
+		return m.EvaluateContextNow()
+	}
+	return nil
+}
+
+// chooseDebounceDelay selects a snappy delay when a prompt change or completed keyword
+// (trailing space / empty line) occurs, and a calmer delay while actively typing mid-word
+// so cruising through multi-segment CLI commands doesn't flash transient HUD layouts.
+func (m *Model) chooseDebounceDelay() time.Duration {
+	if m.emu == nil {
+		return promptChangeDebounceDelay
+	}
+	lines, cursorRow, _ := extractContextScreenLines(m.emu)
+	if cursorRow < 0 || cursorRow >= len(lines) {
+		return promptChangeDebounceDelay
+	}
+	cur := lines[cursorRow]
+	if cur == "" {
+		return promptChangeDebounceDelay
+	}
+	// If cursor line has a prompt marker '#' check what comes after it.
+	if idx := strings.LastIndexByte(cur, '#'); idx >= 0 {
+		after := cur[idx+1:]
+		if strings.TrimSpace(after) == "" {
+			// Idle at prompt (e.g. just hit Enter or changed context) -> snappy update!
+			return promptChangeDebounceDelay
+		}
+		if strings.HasSuffix(after, " ") {
+			// Finished a keyword with a trailing space -> snappy assist!
+			return promptChangeDebounceDelay
+		}
+		// Actively typing mid-word -> calmer debounce to prevent mid-command flashing.
+		return typingDebounceDelay
+	}
+	return promptChangeDebounceDelay
+}
+
 // EvaluateContextNow synchronously parses the current VT screen buffer and returns any
 // async DataProvider commands (leafref fetches + realtime gNMI Subscribe watch) needed for
 // the resolved contextual HUD view.
@@ -1130,6 +1350,23 @@ func (m *Model) EvaluateContextNow() tea.Cmd {
 		paneW = m.emu.Width()
 	}
 	m.cliCtx = parser.ParsePromptAndLineWithWidth(lines, cursorRow, paneW)
+
+	// Instant post-commit refresh: when the '*' dirty flag clears (Dirty: true -> false),
+	// immediately invalidate datastore caches even if the HUD is pinned.
+	committed := prevDirty && !m.cliCtx.Dirty
+	if committed {
+		m.invalidateDatastoreCaches()
+	}
+
+	// When the HUD is pinned (F7 / 'p'), keep the footer's datastore/path fresh but
+	// leave the right HUD's resolved context, scroll position, and live card anchored.
+	if m.hudPinned {
+		if committed {
+			return m.fetchContextDataCmd(true)
+		}
+		return nil
+	}
+
 	m.resolved = resolveActiveContext(m.cliCtx, m.cfg.Schema)
 
 	// Reset selection index when switching to a different contextual view, container, or scope.
@@ -1139,14 +1376,6 @@ func (m *Model) EvaluateContextNow() tea.Cmd {
 		formatScopeKey(m.resolved.ScopeKeys) != prevScopeKey {
 		m.selectedIdx = 0
 		m.contextScroll = 0
-	}
-
-	// Instant post-commit refresh: when the '*' dirty flag clears (Dirty: true -> false),
-	// immediately invalidate datastore caches and re-fetch so newly committed interfaces,
-	// VRFs, and routing policies appear right away without pressing F5.
-	committed := prevDirty && !m.cliCtx.Dirty
-	if committed {
-		m.invalidateDatastoreCaches()
 	}
 
 	var cmds []tea.Cmd
@@ -1487,7 +1716,25 @@ func (m *Model) currentListCount() int {
 	}
 }
 
+func (m *Model) activeAssistHintCount() int {
+	switch m.resolved.ViewKind {
+	case HUDViewInterfaceLeafRef:
+		return len(m.visibleSubinterfaces())
+	case HUDViewPolicyLeafRef:
+		return len(m.visiblePolicies())
+	case HUDViewGenericLeafRef:
+		return len(m.visibleGenericCandidates())
+	case HUDViewEnumOrConstraint:
+		return len(m.visibleEnumOptions())
+	default:
+		return 0
+	}
+}
+
 func (m *Model) currentScrollOffset() int {
+	if m.helpOpen {
+		return m.helpScroll
+	}
 	if m.activeTab == HUDTabXRay {
 		return m.xrayScroll
 	}
@@ -1495,6 +1742,10 @@ func (m *Model) currentScrollOffset() int {
 }
 
 func (m *Model) setCurrentScrollOffset(v int) {
+	if m.helpOpen {
+		m.helpScroll = v
+		return
+	}
 	if m.activeTab == HUDTabXRay {
 		m.xrayScroll = v
 	} else {
@@ -1509,6 +1760,12 @@ func (m *Model) Layout() Layout { return m.layout }
 
 // HUDOpen reports whether the right HUD panel is currently expanded.
 func (m *Model) HUDOpen() bool { return m.hudOpen }
+
+// HUDPinned reports whether the right HUD panel is currently frozen/pinned.
+func (m *Model) HUDPinned() bool { return m.hudPinned }
+
+// HelpOpen reports whether the F1 quick help overlay is currently open.
+func (m *Model) HelpOpen() bool { return m.helpOpen }
 
 // Focus returns which pane currently holds keyboard focus.
 func (m *Model) Focus() FocusPane { return m.focus }

@@ -14,11 +14,13 @@ import (
 )
 
 const (
-	contextDebounceDelay = 100 * time.Millisecond
-	dataCacheTTL         = 5 * time.Second
-	fetchTimeout         = 3 * time.Second
-	maxScrollbackLines   = 2000
-	clickContextScroll   = 400
+	contextDebounceDelay      = 100 * time.Millisecond
+	promptChangeDebounceDelay = 60 * time.Millisecond
+	typingDebounceDelay       = 240 * time.Millisecond
+	dataCacheTTL              = 5 * time.Second
+	fetchTimeout              = 3 * time.Second
+	maxScrollbackLines        = 2000
+	clickContextScroll        = 400
 )
 
 // Async Bubble Tea messages.
@@ -94,25 +96,32 @@ type (
 
 // resolvedContext captures the schema and contextual HUD interpretation of a CLIContext.
 type resolvedContext struct {
-	SchemaPath      string
-	Node            *model.SchemaNode
-	EnumNode        *model.SchemaNode // leaf (or list key leaf) providing enum/identityref/constraint options
-	LeafRefTarget   string
-	IsListKeyLookup bool // true when showing existing instances for a non-leafref YANG list key
-	ScopeKeys       map[string]string
-	ViewKind        HUDViewKind
-	FilterToken     string
-	GNMIPath        string
-	WatchTarget     model.WatchTarget
+	SchemaPath       string
+	Node             *model.SchemaNode
+	PromptSchemaPath string
+	PromptNode       *model.SchemaNode
+	PromptGNMIPath   string
+	PromptKeyValues  map[string]string
+	EnumNode         *model.SchemaNode // leaf (or list key leaf) providing enum/identityref/constraint options
+	LeafRefTarget    string
+	IsListKeyLookup  bool // true when showing existing instances for a non-leafref YANG list key
+	ScopeKeys        map[string]string
+	ViewKind         HUDViewKind
+	FilterToken      string
+	GNMIPath         string
+	WatchTarget      model.WatchTarget
 }
 
 // resolveActiveContext maps a parsed CLIContext against SchemaIndex to determine
-// the active YANG node, any active leafref target, ancestor scope keys, filter token, and HUD view kind.
+// the active YANG node, committed prompt anchor, any active leafref/enum assist,
+// ancestor scope keys, filter token, and stable WatchTarget.
 func resolveActiveContext(cliCtx model.CLIContext, schema model.SchemaIndex) resolvedContext {
 	res := resolvedContext{
-		SchemaPath: "/",
-		ViewKind:   HUDViewOverview,
-		GNMIPath:   "/",
+		SchemaPath:       "/",
+		PromptSchemaPath: "/",
+		ViewKind:         HUDViewOverview,
+		GNMIPath:         "/",
+		PromptGNMIPath:   "/",
 	}
 
 	norm := parser.NormalizeSegmentsToSchema(cliCtx.ActivePath, schema)
@@ -121,6 +130,13 @@ func resolveActiveContext(cliCtx model.CLIContext, schema model.SchemaIndex) res
 	}
 	res.GNMIPath = buildGNMIPath(norm.ConcreteSegments, schema)
 
+	promptNorm := parser.NormalizeSegmentsToSchema(cliCtx.PromptPath, schema)
+	if promptNorm.SchemaPath != "" {
+		res.PromptSchemaPath = promptNorm.SchemaPath
+	}
+	res.PromptGNMIPath = buildGNMIPath(promptNorm.ConcreteSegments, schema)
+	res.PromptKeyValues = cloneScopeKeys(promptNorm.KeyValues)
+
 	var node *model.SchemaNode
 	if schema != nil && res.SchemaPath != "" {
 		if n, ok := schema.Lookup(res.SchemaPath); ok {
@@ -128,6 +144,12 @@ func resolveActiveContext(cliCtx model.CLIContext, schema model.SchemaIndex) res
 		}
 	}
 	res.Node = node
+
+	if schema != nil && res.PromptSchemaPath != "" {
+		if pn, ok := schema.Lookup(res.PromptSchemaPath); ok {
+			res.PromptNode = pn
+		}
+	}
 
 	leafRefTarget := ""
 	leafRefRawPath := ""
@@ -185,7 +207,7 @@ func resolveActiveContext(cliCtx model.CLIContext, schema model.SchemaIndex) res
 	res.LeafRefTarget = leafRefTarget
 	res.ScopeKeys = computeLeafRefScopeKeys(res.SchemaPath, leafRefTarget, leafRefRawPath, norm.KeyValues)
 	res.ViewKind = classifyLeafRefView(leafRefTarget, res.IsListKeyLookup)
-	res.WatchTarget = detectWatchTarget(res.SchemaPath, norm.KeyValues)
+	res.WatchTarget = resolveStableWatchTarget(cliCtx, norm, promptNorm)
 
 	// Activate live enum/identityref/constraints card when typing a list key with enum/identityref
 	// choices OR a non-leafref leaf that has enums/identityrefs, range/pattern, default, or units.
@@ -795,9 +817,71 @@ func fetchDatastoreValueCmd(provider model.DataProvider, seq uint64, concretePat
 }
 
 func scheduleContextDebounceCmd(seq uint64) tea.Cmd {
-	return tea.Tick(contextDebounceDelay, func(time.Time) tea.Msg {
+	return scheduleContextDebounceCmdWithDelay(seq, contextDebounceDelay)
+}
+
+func scheduleContextDebounceCmdWithDelay(seq uint64, delay time.Duration) tea.Cmd {
+	return tea.Tick(delay, func(time.Time) tea.Msg {
 		return contextDebounceMsg{seq: seq}
 	})
+}
+
+// resolveStableWatchTarget picks the realtime gNMI Subscribe target without thrashing on
+// in-progress partial key tokens (e.g. typing "interface eth" or "ospf instance ma").
+// While a key token is still being typed without a trailing space, it stays anchored to
+// the committed prompt's watch target until the user finishes the token or commits the context.
+func resolveStableWatchTarget(cliCtx model.CLIContext, norm, promptNorm parser.NormalizedPath) model.WatchTarget {
+	promptTarget := detectWatchTarget(promptNorm.SchemaPath, promptNorm.KeyValues)
+	activeTarget := detectWatchTarget(norm.SchemaPath, norm.KeyValues)
+
+	if activeTarget.Kind == "" {
+		return promptTarget
+	}
+
+	// If the user is mid-token (no trailing space) and typing the exact key that drives
+	// activeTarget, keep the committed promptTarget (or drop only the partial sub-key) so
+	// we don't cancel & restart gNMI Subscribe on every single letter typed.
+	if !cliCtx.TrailingSpace && cliCtx.CurrentToken != "" && len(cliCtx.Tokens) > 0 {
+		tok := strings.TrimSpace(cliCtx.CurrentToken)
+		if watchTargetDependsOnPartialToken(activeTarget, promptTarget, tok) {
+			return promptTarget
+		}
+	}
+
+	return activeTarget
+}
+
+func watchTargetDependsOnPartialToken(active, prompt model.WatchTarget, tok string) bool {
+	if tok == "" {
+		return false
+	}
+	switch active.Kind {
+	case model.WatchInterface:
+		return active.InterfaceName != prompt.InterfaceName &&
+			(strings.EqualFold(active.InterfaceName, tok) || strings.EqualFold(active.InterfaceName, stripSubifSuffix(tok)))
+	case model.WatchNetworkInstance:
+		return active.NetworkInstance != prompt.NetworkInstance &&
+			strings.EqualFold(active.NetworkInstance, tok)
+	case model.WatchBGP:
+		return active.NetworkInstance != prompt.NetworkInstance &&
+			strings.EqualFold(active.NetworkInstance, tok)
+	case model.WatchOSPF:
+		if active.InstanceName != "" && active.InstanceName != prompt.InstanceName && strings.EqualFold(active.InstanceName, tok) {
+			return true
+		}
+		return active.NetworkInstance != prompt.NetworkInstance && strings.EqualFold(active.NetworkInstance, tok)
+	case model.WatchISIS:
+		if active.InstanceName != "" && active.InstanceName != prompt.InstanceName && strings.EqualFold(active.InstanceName, tok) {
+			return true
+		}
+		return active.NetworkInstance != prompt.NetworkInstance && strings.EqualFold(active.NetworkInstance, tok)
+	case model.WatchVXLAN:
+		if active.VXLANIndex != "" && active.VXLANIndex != prompt.VXLANIndex && strings.EqualFold(active.VXLANIndex, tok) {
+			return true
+		}
+		return active.TunnelInterface != prompt.TunnelInterface && strings.EqualFold(active.TunnelInterface, tok)
+	}
+	return false
 }
 
 func scheduleClipboardClearCmd(seq uint64) tea.Cmd {

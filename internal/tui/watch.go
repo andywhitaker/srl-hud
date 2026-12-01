@@ -123,6 +123,8 @@ func waitForWatchUpdateCmd(seq uint64, ctx context.Context, ch <-chan model.Live
 
 // syncWatchTarget starts, keeps, or cancels the active realtime gNMI Subscribe stream
 // based on HUD visibility, datastore connectivity, and the resolved CLI WatchTarget.
+// When switching between two live watch targets, it keeps the previous card rendered
+// (stale-while-revalidate) until the new snapshot arrives so the layout never jumps.
 func (m *Model) syncWatchTarget() tea.Cmd {
 	desired := m.resolved.WatchTarget
 	if !m.hudOpen || !m.layout.ShowHUD || !m.dataConnected() || desired.Kind == "" {
@@ -133,7 +135,15 @@ func (m *Model) syncWatchTarget() tea.Cmd {
 		return nil
 	}
 
-	m.stopWatch()
+	hadLiveCard := m.hasLiveCard()
+	if hadLiveCard {
+		// Stale-while-revalidate: cancel old stream without blanking the displayed card
+		// until the new target's snapshot arrives.
+		m.cancelWatchStreamOnly()
+		m.liveWatchUpdating = true
+	} else {
+		m.stopWatch()
+	}
 
 	watchCtx, cancel := context.WithCancel(context.Background())
 	m.watchSeq++
@@ -147,33 +157,79 @@ func (m *Model) syncWatchTarget() tea.Cmd {
 		m.watchCancel = nil
 		m.activeWatchTarget = model.WatchTarget{}
 		m.liveWatchErr = err
+		m.liveWatchUpdating = false
 		return nil
 	}
 	if ch == nil {
 		cancel()
 		m.watchCancel = nil
 		m.activeWatchTarget = model.WatchTarget{}
+		m.liveWatchUpdating = false
 		return nil
 	}
 	return waitForWatchUpdateCmd(seq, watchCtx, ch)
 }
 
-// stopWatch immediately cancels any active gNMI Subscribe stream and clears cached live state.
-func (m *Model) stopWatch() {
+// cancelWatchStreamOnly stops the active gNMI Subscribe goroutine while preserving the last
+// rendered live card for smooth stale-while-revalidate transitions.
+func (m *Model) cancelWatchStreamOnly() {
 	if m.watchCancel != nil {
 		m.watchCancel()
 		m.watchCancel = nil
 	}
 	m.watchSeq++
 	m.activeWatchTarget = model.WatchTarget{}
+	m.liveWatchErr = nil
+	m.liveWatchSynced = false
+}
+
+// stopWatch immediately cancels any active gNMI Subscribe stream and clears cached live state.
+func (m *Model) stopWatch() {
+	m.cancelWatchStreamOnly()
 	m.liveInterface = nil
 	m.liveBGP = nil
 	m.liveNI = nil
 	m.liveOSPF = nil
 	m.liveISIS = nil
 	m.liveVXLAN = nil
-	m.liveWatchErr = nil
-	m.liveWatchSynced = false
+	m.liveWatchUpdating = false
+}
+
+// hasLiveCard reports whether any realtime telemetry card currently has data to render.
+func (m *Model) hasLiveCard() bool {
+	return m.liveInterface != nil ||
+		m.liveBGP != nil ||
+		m.liveOSPF != nil ||
+		m.liveISIS != nil ||
+		m.liveVXLAN != nil ||
+		m.liveNI != nil
+}
+
+// buildActiveLiveCardRows returns the rows for whichever realtime telemetry card is active.
+func (m *Model) buildActiveLiveCardRows(w int) []hudRenderedRow {
+	switch {
+	case m.liveInterface != nil:
+		return m.buildLiveInterfaceCardRows(w)
+	case m.liveBGP != nil:
+		return m.buildLiveBGPCardRows(w)
+	case m.liveOSPF != nil:
+		return m.buildLiveOSPFCardRows(w)
+	case m.liveISIS != nil:
+		return m.buildLiveISISCardRows(w)
+	case m.liveVXLAN != nil:
+		return m.buildLiveVXLANCardRows(w)
+	case m.liveNI != nil:
+		return m.buildLiveNetworkInstanceCardRows(w)
+	default:
+		return nil
+	}
+}
+
+func (m *Model) liveCardBadge() (string, lipgloss.Style) {
+	if m.liveWatchUpdating {
+		return "↻ SYNC", m.styles.badgeWarn
+	}
+	return "● LIVE", m.styles.liveBadge
 }
 
 // handleWatchUpdateMsg applies an incoming realtime watch snapshot and chains the next wait Cmd.
@@ -186,10 +242,12 @@ func (m *Model) handleWatchUpdateMsg(msg watchUpdateMsg) (tea.Model, tea.Cmd) {
 	}
 	if msg.update.Err != nil {
 		m.liveWatchErr = msg.update.Err
+		m.liveWatchUpdating = false
 	} else {
 		m.liveWatchErr = nil
 		if msg.update.Synced {
 			m.liveWatchSynced = true
+			m.liveWatchUpdating = false
 		}
 		clearOthers := func() {
 			m.liveInterface = nil
@@ -198,6 +256,7 @@ func (m *Model) handleWatchUpdateMsg(msg watchUpdateMsg) (tea.Model, tea.Cmd) {
 			m.liveOSPF = nil
 			m.liveISIS = nil
 			m.liveVXLAN = nil
+			m.liveWatchUpdating = false
 		}
 		if msg.update.Interface != nil {
 			cp := *msg.update.Interface
@@ -275,12 +334,12 @@ func (m *Model) buildLiveInterfaceCardRows(w int) []hudRenderedRow {
 		rows = append(rows, hudRenderedRow{text: text})
 	}
 
-	// Header row: LIVE INTERFACE (<name>) + right-aligned emerald ● LIVE badge.
-	badgePlain := "● LIVE"
+	// Header row: LIVE INTERFACE (<name>) + right-aligned ● LIVE / ↻ SYNC badge.
+	badgePlain, badgeStyle := m.liveCardBadge()
 	titlePlain := fmt.Sprintf("LIVE INTERFACE (%s)", emptyFallback(st.Name, m.activeWatchTarget.InterfaceName))
 	titleAvail := max(8, w-len(badgePlain)-1)
 	left := m.styles.sectionTitle.Render(truncatePlain(titlePlain, titleAvail))
-	right := m.styles.liveBadge.Render(badgePlain)
+	right := badgeStyle.Render(badgePlain)
 	gap := w - lipgloss.Width(left) - lipgloss.Width(right)
 	if gap < 1 {
 		gap = 1
@@ -381,13 +440,13 @@ func (m *Model) buildLiveBGPCardRows(w int) []hudRenderedRow {
 		rows = append(rows, hudRenderedRow{text: text})
 	}
 
-	// Header row: LIVE BGP (<ni>) + right-aligned emerald ● LIVE badge.
-	badgePlain := "● LIVE"
+	// Header row: LIVE BGP (<ni>) + right-aligned ● LIVE / ↻ SYNC badge.
+	badgePlain, badgeStyle := m.liveCardBadge()
 	niName := emptyFallback(bgp.NetworkInstance, m.activeWatchTarget.NetworkInstance)
 	titlePlain := fmt.Sprintf("LIVE BGP (%s)", niName)
 	titleAvail := max(8, w-len(badgePlain)-1)
 	left := m.styles.sectionTitle.Render(truncatePlain(titlePlain, titleAvail))
-	right := m.styles.liveBadge.Render(badgePlain)
+	right := badgeStyle.Render(badgePlain)
 	gap := w - lipgloss.Width(left) - lipgloss.Width(right)
 	if gap < 1 {
 		gap = 1
@@ -459,12 +518,12 @@ func (m *Model) buildLiveNetworkInstanceCardRows(w int) []hudRenderedRow {
 		rows = append(rows, hudRenderedRow{text: text})
 	}
 
-	badgePlain := "● LIVE"
+	badgePlain, badgeStyle := m.liveCardBadge()
 	niName := emptyFallback(ni.Name, m.activeWatchTarget.NetworkInstance)
 	titlePlain := fmt.Sprintf("LIVE VRF (%s)", niName)
 	titleAvail := max(8, w-len(badgePlain)-1)
 	left := m.styles.sectionTitle.Render(truncatePlain(titlePlain, titleAvail))
-	right := m.styles.liveBadge.Render(badgePlain)
+	right := badgeStyle.Render(badgePlain)
 	gap := w - lipgloss.Width(left) - lipgloss.Width(right)
 	if gap < 1 {
 		gap = 1
@@ -576,13 +635,13 @@ func (m *Model) buildLiveOSPFCardRows(w int) []hudRenderedRow {
 	var rows []hudRenderedRow
 	add := func(text string) { rows = append(rows, hudRenderedRow{text: text}) }
 
-	badgePlain := "● LIVE"
+	badgePlain, badgeStyle := m.liveCardBadge()
 	titlePlain := fmt.Sprintf("LIVE OSPF (%s)", emptyFallback(st.NetworkInstance, m.activeWatchTarget.NetworkInstance))
 	if st.InstanceFilter != "" {
 		titlePlain = fmt.Sprintf("LIVE OSPF (%s/%s)", emptyFallback(st.NetworkInstance, m.activeWatchTarget.NetworkInstance), st.InstanceFilter)
 	}
 	left := m.styles.sectionTitle.Render(truncatePlain(titlePlain, max(8, w-len(badgePlain)-1)))
-	right := m.styles.liveBadge.Render(badgePlain)
+	right := badgeStyle.Render(badgePlain)
 	gap := max(1, w-lipgloss.Width(left)-lipgloss.Width(right))
 	add(left + strings.Repeat(" ", gap) + right)
 
@@ -633,13 +692,13 @@ func (m *Model) buildLiveISISCardRows(w int) []hudRenderedRow {
 	var rows []hudRenderedRow
 	add := func(text string) { rows = append(rows, hudRenderedRow{text: text}) }
 
-	badgePlain := "● LIVE"
+	badgePlain, badgeStyle := m.liveCardBadge()
 	titlePlain := fmt.Sprintf("LIVE IS-IS (%s)", emptyFallback(st.NetworkInstance, m.activeWatchTarget.NetworkInstance))
 	if st.InstanceFilter != "" {
 		titlePlain = fmt.Sprintf("LIVE IS-IS (%s/%s)", emptyFallback(st.NetworkInstance, m.activeWatchTarget.NetworkInstance), st.InstanceFilter)
 	}
 	left := m.styles.sectionTitle.Render(truncatePlain(titlePlain, max(8, w-len(badgePlain)-1)))
-	right := m.styles.liveBadge.Render(badgePlain)
+	right := badgeStyle.Render(badgePlain)
 	gap := max(1, w-lipgloss.Width(left)-lipgloss.Width(right))
 	add(left + strings.Repeat(" ", gap) + right)
 
@@ -695,13 +754,13 @@ func (m *Model) buildLiveVXLANCardRows(w int) []hudRenderedRow {
 	var rows []hudRenderedRow
 	add := func(text string) { rows = append(rows, hudRenderedRow{text: text}) }
 
-	badgePlain := "● LIVE"
+	badgePlain, badgeStyle := m.liveCardBadge()
 	titlePlain := fmt.Sprintf("LIVE VXLAN (%s)", emptyFallback(st.TunnelInterface, m.activeWatchTarget.TunnelInterface))
 	if st.IndexFilter != "" {
 		titlePlain = fmt.Sprintf("LIVE VXLAN (%s.%s)", emptyFallback(st.TunnelInterface, m.activeWatchTarget.TunnelInterface), st.IndexFilter)
 	}
 	left := m.styles.sectionTitle.Render(truncatePlain(titlePlain, max(8, w-len(badgePlain)-1)))
-	right := m.styles.liveBadge.Render(badgePlain)
+	right := badgeStyle.Render(badgePlain)
 	gap := max(1, w-lipgloss.Width(left)-lipgloss.Width(right))
 	add(left + strings.Repeat(" ", gap) + right)
 

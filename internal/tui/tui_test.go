@@ -2066,7 +2066,7 @@ func TestDatastoreModeAwarenessStateRunningCandidate(t *testing.T) {
 		t.Fatalf("expected RO state child sorted first in state mode, got %+v", children)
 	}
 	view := parser.StripANSI(m.View())
-	for _, want := range []string{"[STATE]", "RO first", "state (RO operational)"} {
+	for _, want := range []string{"[STATE]", "Read-only operational state", "RO first"} {
 		if !strings.Contains(view, want) {
 			t.Errorf("state mode view missing %q:\n%s", want, view)
 		}
@@ -2427,5 +2427,180 @@ func TestUniversalListKeyInstancesAndIdentityRefChoices(t *testing.T) {
 		if !strings.Contains(afiView, want) {
 			t.Errorf("afi-safi key identityref view missing %q:\n%s", want, afiView)
 		}
+	}
+}
+
+func TestCalmUXTwoZonePinHelpLiveChildXRay(t *testing.T) {
+	dp := newMockDataProvider()
+	dp.stateValues["/interface[name=ethernet-1/1]/description"] = "Uplink to spine1"
+
+	var watchedTargets []model.WatchTarget
+	dp.watchFn = func(ctx context.Context, target model.WatchTarget) (<-chan model.LiveUpdate, error) {
+		watchedTargets = append(watchedTargets, target)
+		ch := make(chan model.LiveUpdate, 1)
+		switch target.Kind {
+		case model.WatchBGP:
+			ch <- model.LiveUpdate{
+				Target: target,
+				Synced: true,
+				BGP: &model.LiveBGPState{
+					NetworkInstance:  target.NetworkInstance,
+					AutonomousSystem: 65001,
+					RouterID:         "10.0.0.1",
+					Neighbors: []model.LiveBGPNeighbor{
+						{PeerAddress: "10.0.0.11", PeerAS: 65000, SessionState: "established", ReceivedRoutes: 4, SentRoutes: 4},
+					},
+				},
+			}
+		case model.WatchInterface:
+			ch <- model.LiveUpdate{
+				Target: target,
+				Synced: true,
+				Interface: &model.LiveInterfaceState{
+					Name:       target.InterfaceName,
+					AdminState: "enable",
+					OperState:  "up",
+					Speed:      "100G",
+				},
+			}
+		}
+		close(ch)
+		return ch, nil
+	}
+
+	var injected string
+	m, err := NewModel(Config{
+		Schema:         newMockSchema(),
+		Data:           dp,
+		InitialHUDOpen: true,
+		ColorMode:      "none",
+		Version:        "0.1.0-test",
+	})
+	if err != nil {
+		t.Fatalf("NewModel: %v", err)
+	}
+	m.writeInput = func(b []byte) error {
+		injected += string(b)
+		return nil
+	}
+	m.Update(tea.WindowSizeMsg{Width: 140, Height: 40})
+
+	// 1. Two-Zone Persistent Live Card: inside BGP, typing `import-policy ` keeps LIVE BGP
+	//    anchored in the Top Zone while opening ROUTING POLICIES in the Bottom Zone!
+	m.FeedVTOutput([]byte("--{ candidate shared default }--[ network-instance default protocols bgp ]--\r\nA:root@leaf1# import-policy "))
+	runCmd(m, m.EvaluateContextNow())
+	if m.ActiveView() != HUDViewPolicyLeafRef {
+		t.Fatalf("expected HUDViewPolicyLeafRef, got %v", m.ActiveView())
+	}
+	twoZoneView := parser.StripANSI(m.View())
+	for _, want := range []string{"LIVE BGP (default)", "10.0.0.11", "ROUTING POLICIES", "IMPORT-SPINE"} {
+		if !strings.Contains(twoZoneView, want) {
+			t.Errorf("two-zone view missing %q (live card must stay pinned during assist):\n%s", want, twoZoneView)
+		}
+	}
+
+	// 2. X-Ray Hint Badge: switching to 2:X-Ray while assist hints are active keeps X-Ray open
+	//    and shows a highlighted `1:Context •N` count pill in the tab header.
+	m.activeTab = HUDTabXRay
+	xrayTabView := parser.StripANSI(m.View())
+	if !strings.Contains(xrayTabView, "1:Context •3") {
+		t.Errorf("expected '1:Context •3' hint badge on tab while on X-Ray, got:\n%s", xrayTabView)
+	}
+	m.activeTab = HUDTabContext
+
+	// 3. Partial-Key Watch Stability: typing `interface eth` (mid-word, no trailing space)
+	//    must NOT start a gNMI watch for partial token "eth".
+	watchedTargets = nil
+	m.FeedVTOutput([]byte("\x1b[2J\x1b[H--{ running }--[ ]--\r\nA:root@leaf1# interface eth"))
+	runCmd(m, m.EvaluateContextNow())
+	for _, wt := range watchedTargets {
+		if wt.InterfaceName == "eth" {
+			t.Fatalf("unexpected Watch triggered for partial mid-word key %+v", wt)
+		}
+	}
+
+	// Completing the key with a space/prompt cleanly triggers WatchInterface("ethernet-1/1").
+	m.FeedVTOutput([]byte("\x1b[2J\x1b[H--{ running }--[ interface ethernet-1/1 ]--\r\nA:root@leaf1# "))
+	runCmd(m, m.EvaluateContextNow())
+	if m.liveInterface == nil || m.liveInterface.Name != "ethernet-1/1" {
+		t.Fatalf("expected liveInterface for ethernet-1/1, got %+v", m.liveInterface)
+	}
+
+	// 4. HUD Pin / Freeze (F7): pinning freezes the right HUD on ethernet-1/1 even while
+	//    navigating to another CLI context, while the footer stays live; unpinning syncs immediately.
+	_, cmd := m.Update(tea.KeyMsg{Type: tea.KeyF7})
+	runCmd(m, cmd)
+	if !m.HUDPinned() {
+		t.Fatalf("expected F7 to pin HUD")
+	}
+	m.FeedVTOutput([]byte("\x1b[2J\x1b[H--{ candidate shared default }--[ network-instance default ]--\r\nA:root@leaf1# "))
+	runCmd(m, m.EvaluateContextNow())
+	pinnedView := parser.StripANSI(m.View())
+	if !strings.Contains(pinnedView, "[PINNED]") || !strings.Contains(pinnedView, "LIVE INTERFACE (ethernet-1/1)") {
+		t.Errorf("expected pinned HUD to retain ethernet-1/1 live card and [PINNED] badge, got:\n%s", pinnedView)
+	}
+	if !strings.Contains(pinnedView, "/network-instance/default") {
+		t.Errorf("expected footer breadcrumb to stay live while pinned, got:\n%s", pinnedView)
+	}
+	// Unpin via F7 -> immediately syncs to /network-instance/default.
+	_, cmd = m.Update(tea.KeyMsg{Type: tea.KeyF7})
+	runCmd(m, cmd)
+	if m.HUDPinned() {
+		t.Fatalf("expected second F7 to unpin HUD")
+	}
+	if m.resolved.SchemaPath != "/network-instance" {
+		t.Fatalf("expected unpinning to sync resolved path to /network-instance, got %q", m.resolved.SchemaPath)
+	}
+
+	// 5. Live Child X-Ray + [i] Insert: clicking/activating child `description` under ethernet-1/1
+	//    fetches its concrete live value in X-Ray and supports pressing 'i' to type it into CLI.
+	m.FeedVTOutput([]byte("\x1b[2J\x1b[H--{ running }--[ interface ethernet-1/1 ]--\r\nA:root@leaf1# "))
+	runCmd(m, m.EvaluateContextNow())
+	descNode, _ := m.cfg.Schema.Lookup("/interface/description")
+	runCmd(m, m.inspectChildSchemaPath(descNode))
+	childXRayView := parser.StripANSI(m.View())
+	for _, want := range []string{"Running cfg:", "Uplink to spine1", "[i] Type 'description' into CLI"} {
+		if !strings.Contains(childXRayView, want) {
+			t.Errorf("live child X-Ray view missing %q:\n%s", want, childXRayView)
+		}
+	}
+	m.focus = FocusHUD
+	m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'i'}})
+	if !strings.Contains(injected, "description ") || m.Focus() != FocusCLI {
+		t.Fatalf("expected 'i' in X-Ray to inject 'description ' and return focus to CLI, injected=%q focus=%v", injected, m.Focus())
+	}
+
+	// 6. Focus-Tinted Divider (┃) + F1 Quick Help + Esc dismiss.
+	m.Update(tea.KeyMsg{Type: tea.KeyCtrlCloseBracket})
+	if m.Focus() != FocusHUD {
+		t.Fatalf("expected Ctrl+] to focus HUD")
+	}
+	focusedView := parser.StripANSI(m.View())
+	if strings.Contains(focusedView, "\n--{") && !strings.Contains(focusedView, "┃") {
+		t.Errorf("expected bold ┃ divider when HUD is focused")
+	}
+	m.Update(tea.KeyMsg{Type: tea.KeyF1})
+	if !m.HelpOpen() {
+		t.Fatalf("expected F1 to open Quick Help")
+	}
+	helpView := parser.StripANSI(m.View())
+	for _, want := range []string{"QUICK HELP", "GLOBAL SHORTCUTS", "SESSION INFO", "▼"} {
+		if !strings.Contains(helpView, want) {
+			t.Errorf("F1 Quick Help view missing %q:\n%s", want, helpView)
+		}
+	}
+	// Scrolling down in Quick Help reveals the Version & YANG stats rows.
+	m.Update(tea.KeyMsg{Type: tea.KeyPgDown})
+	helpScrolled := parser.StripANSI(m.View())
+	if !strings.Contains(helpScrolled, "0.1.0-test") {
+		t.Errorf("scrolled F1 Quick Help view missing version '0.1.0-test':\n%s", helpScrolled)
+	}
+	m.Update(tea.KeyMsg{Type: tea.KeyEsc})
+	if m.HelpOpen() {
+		t.Fatalf("expected Esc to close Quick Help")
+	}
+	m.Update(tea.KeyMsg{Type: tea.KeyEsc})
+	if m.Focus() != FocusCLI {
+		t.Fatalf("expected Esc while HUD focused to return focus to CLI")
 	}
 }

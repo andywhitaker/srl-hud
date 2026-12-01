@@ -22,10 +22,13 @@ type themeStyles struct {
 	dividerFocused  lipgloss.Style
 	dividerDragging lipgloss.Style
 	hudHeader       lipgloss.Style
-	tabActive      lipgloss.Style
-	tabInactive    lipgloss.Style
-	sectionTitle   lipgloss.Style
-	subtleRule     lipgloss.Style
+	tabActive       lipgloss.Style
+	tabInactive     lipgloss.Style
+	tabHintBadge    lipgloss.Style
+	pinBadgeActive  lipgloss.Style
+	zoneSeparator   lipgloss.Style
+	sectionTitle    lipgloss.Style
+	subtleRule      lipgloss.Style
 
 	// Text hierarchy
 	title      lipgloss.Style
@@ -113,10 +116,13 @@ func newThemeStyles(profile termenv.Profile) themeStyles {
 		dividerFocused:  s().Foreground(cBorderFocus).Bold(true),
 		dividerDragging: s().Foreground(cAccent).Bold(true),
 		hudHeader:       s().Foreground(cBright).Background(cBarBg).Bold(true),
-		tabActive:      s().Foreground(cBright).Background(cTabActiveBg).Bold(true),
-		tabInactive:    s().Foreground(cMuted).Background(cBarBg),
-		sectionTitle:   s().Foreground(cAccent).Bold(true),
-		subtleRule:     s().Foreground(cSubtle),
+		tabActive:       s().Foreground(cBright).Background(cTabActiveBg).Bold(true),
+		tabInactive:     s().Foreground(cMuted).Background(cBarBg),
+		tabHintBadge:    s().Foreground(cAmber).Background(cBarBg).Bold(true),
+		pinBadgeActive:  s().Foreground(cAmber).Background(cBarBg).Bold(true),
+		zoneSeparator:   s().Foreground(cBorderFocus),
+		sectionTitle:    s().Foreground(cAccent).Bold(true),
+		subtleRule:      s().Foreground(cSubtle),
 
 		title:      s().Foreground(cBright).Bold(true),
 		pathText:   s().Foreground(cBlue).Bold(true),
