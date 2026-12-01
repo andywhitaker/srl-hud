@@ -955,11 +955,15 @@ class LiveSrlHudSession:
             f"LINES={ROWS}",
         ]
         if self.with_creds:
+            user = os.environ.get("SRL_HUD_USER", "admin")
+            password = os.environ.get("SRL_HUD_PASS", "")
+            if not password:
+                raise RuntimeError("SRL_HUD_PASS environment variable must be set when with_creds=True")
             cmd += [
                 "-e",
-                f"SRL_HUD_USER={os.environ.get('SRL_HUD_USER', 'admin')}",
+                f"SRL_HUD_USER={user}",
                 "-e",
-                f"SRL_HUD_PASS={os.environ.get('SRL_HUD_PASS', 'NokiaSrl1!')}",
+                f"SRL_HUD_PASS={password}",
             ]
         cmd += [
             self.container,
@@ -1343,7 +1347,7 @@ def capture_all_screenshots(
                 sess_unauth.start()
                 assert sess_unauth.wait_for("leaf1#", timeout=15.0, settle=0.9)
                 assert sess_unauth.wait_for("YANG-only", timeout=8.0, settle=0.5)
-                sess_unauth.send("\x1bOS", delay_after=0.6)  # F4
+                sess_unauth.send("\x1b[17~", delay_after=0.6)  # F6
                 assert sess_unauth.wait_for("gNMI Login", timeout=6.0, settle=0.4)
                 # Populate Username ("admin") if blank, then Tab to Password and enter masked demo secret
                 if "Username: admin" not in "\n".join(sess_unauth.emu.plain_lines()):

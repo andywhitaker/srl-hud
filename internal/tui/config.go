@@ -26,10 +26,10 @@ type Config struct {
 	Data model.DataProvider
 
 	// ConnectFunc establishes an authenticated gNMI DataProvider using in-memory credentials
-	// submitted via the F4 login modal. May be nil if interactive auth is unavailable.
+	// submitted via the F6 login modal. May be nil if interactive auth is unavailable.
 	ConnectFunc func(username, password string) (model.DataProvider, error)
 
-	// DefaultUsername optionally pre-fills the username field in the F4 login modal
+	// DefaultUsername optionally pre-fills the username field in the F6 login modal
 	// (e.g. from --user, SRL_HUD_USER, or GNMI_USER). Passwords are never pre-filled.
 	DefaultUsername string
 
