@@ -2,6 +2,8 @@
 
 On-box contextual HUD and click-to-inspect YANG X-Ray TUI wrapper for Nokia SR Linux `sr_cli`.
 
+![srl-hud contextual HUD with live BGP telemetry and Patchy](docs/srl-hud-bgp-patchy.png)
+
 `srl-hud` wraps native `sr_cli` in a real PTY + VT100 terminal emulator on the left while adding a collapsible contextual HUD panel on the right. When the HUD is closed (`F2` or `Ctrl+\`), it looks and behaves like stock `sr_cli`.
 
 ## Quick Install
@@ -12,12 +14,14 @@ Pre-built static `linux/amd64` release artifacts are published on [GitHub Releas
 
 Installs `/usr/local/bin/srl-hud` and automatically pre-warms the shared SR Linux YANG schema cache (`/var/cache/srl-hud/schema.gob`).
 
-**Directly on an SR Linux node (from Linux bash):**
+**Directly on an SR Linux switch (SSH in as `linuxadmin`, or type `bash` from `sr_cli`):**
 ```bash
 curl -fsSL -o /tmp/srl-hud_0.1.0_amd64.deb \
   https://github.com/andywhitaker/srl-hud/releases/latest/download/srl-hud_0.1.0_amd64.deb
 sudo dpkg -i /tmp/srl-hud_0.1.0_amd64.deb
 ```
+
+*(If your switch does not have outbound internet access, download the `.deb` on your workstation from [GitHub Releases](https://github.com/andywhitaker/srl-hud/releases/latest), `scp` it to `/tmp/` on the switch, and run `sudo dpkg -i /tmp/srl-hud_0.1.0_amd64.deb`.)*
 
 **On a Containerlab SR Linux node (from your lab host):**
 ```bash
